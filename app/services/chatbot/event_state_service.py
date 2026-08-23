@@ -2,13 +2,20 @@
 
 from __future__ import annotations
 
+import json
+import logging
 from typing import Any
+
+from langgraph.errors import NodeError, NodeTimeoutError
+from langgraph.graph import END
+from langgraph.types import Command, RetryPolicy
 
 from app.config.const.chatbot import (
     MAX_CV_DOCUMENTS,
     NODE_COMPARE_CVS,
     NODE_MATCH_JOBS,
     NODE_PARENT_PLANNER,
+    NODE_RESPOND,
     NODE_SCRAPE_JOBS,
 )
 from app.models.chatbot.state import (
@@ -20,6 +27,7 @@ from app.models.chatbot.state import (
     PlanStepState,
     TimelineEventState,
     ValidationEntryState,
+    ValidationErrorEntryState,
     ValidationState,
     add_chat_messages,
 )
@@ -28,6 +36,25 @@ from app.repositories.chatbot.conversation_state_repository import (
 )
 from app.services.chatbot.job_key_utils import JobKeyUtils
 from app.services.chatbot.upload_parser import UploadParser
+
+LOGGER = logging.getLogger(__name__)
+
+
+class GraphValidationError(RuntimeError):
+    """Stop graph execution while preserving a structured state update."""
+
+    def __init__(self, update: dict[str, Any]) -> None:
+        validation: dict[str, Any] = dict(update.get("validation") or {})
+        errors: list[dict[str, Any]] = [
+            dict(entry)
+            for entry in (validation.get("errors") or [])
+            if isinstance(entry, dict)
+        ]
+        message = "Graph validation failed"
+        if errors:
+            message = f"{message}: {json.dumps(errors, ensure_ascii=False)}"
+        super().__init__(message)
+        self.update = update
 
 
 class EventStateService:
@@ -45,9 +72,9 @@ class EventStateService:
         validation: ValidationState | None,
         *,
         passed: list[ValidationEntryState] | None = None,
-        errors: list[ValidationEntryState] | None = None,
+        errors: list[ValidationErrorEntryState] | None = None,
     ) -> ValidationState:
-        current: dict[str, ValidationEntryState] = {}
+        current: dict[str, Any] = {}
         buckets: dict[str, str] = {}
         for bucket in ("passed", "errors"):
             for entry in (validation or {}).get(bucket, []):
@@ -69,6 +96,120 @@ class EventStateService:
     @staticmethod
     def validation_entry(code: str, message: str) -> ValidationEntryState:
         return {"code": code, "message": message}
+
+    @staticmethod
+    def validation_error(
+        code: str,
+        message: str,
+        *,
+        input_condition: Any,
+        expected_condition: Any,
+    ) -> ValidationErrorEntryState:
+        return {
+            "type": "VALIDATION_ERROR",
+            "code": code,
+            "message": message,
+            "details": {
+                "input": input_condition,
+                "expected": expected_condition,
+            },
+        }
+
+    @staticmethod
+    def retry_policy() -> RetryPolicy:
+        return RetryPolicy(
+            max_attempts=3,
+            retry_on=(ConnectionError, TimeoutError, NodeTimeoutError),
+        )
+
+    def handle_node_error(
+        self,
+        state: dict[str, Any],
+        error: NodeError,
+    ) -> Command:
+        return Command(update=self._error_update(state, error), goto=END)
+
+    def handle_parent_node_error(
+        self,
+        state: dict[str, Any],
+        error: NodeError,
+    ) -> Command:
+        destination = END if error.node == NODE_RESPOND else NODE_RESPOND
+        return Command(update=self._error_update(state, error), goto=destination)
+
+    def _error_update(
+        self,
+        state: dict[str, Any],
+        error: NodeError,
+    ) -> dict[str, Any]:
+        failure: BaseException = error.error
+        if isinstance(failure, GraphValidationError):
+            return failure.update
+
+        LOGGER.error(
+            "Chatbot node %s failed",
+            error.node,
+            exc_info=(type(failure), failure, failure.__traceback__),
+        )
+        validation = self.update_validation(
+            state.get("validation"),
+            errors=[
+                self.validation_error(
+                    "INTERNAL_SERVER_ERROR",
+                    "Internal server error.",
+                    input_condition={"node": error.node},
+                    expected_condition={"status": "success"},
+                )
+            ],
+        )
+        return {
+            "validation": validation,
+            "timeline": self.append_event(
+                list(state.get("timeline") or []),
+                node=error.node,
+                status="failed",
+                summary="Internal server error.",
+            ),
+        }
+
+    @staticmethod
+    def raise_validation(update: dict[str, Any]) -> None:
+        raise GraphValidationError(update)
+
+    def raise_execution_failure(
+        self,
+        state: dict[str, Any],
+        *,
+        node: str,
+        failure_count: int,
+        args: dict[str, Any] | None = None,
+    ) -> None:
+        validation = self.update_validation(
+            state.get("validation"),
+            errors=[
+                self.validation_error(
+                    "NODE_EXECUTION_CHECK",
+                    "Node execution failed.",
+                    input_condition={
+                        "node": node,
+                        "failure_count": failure_count,
+                    },
+                    expected_condition={"failure_count": 0},
+                )
+            ],
+        )
+        update: dict[str, Any] = {
+            "validation": validation,
+            "timeline": self.append_event(
+                list(state.get("timeline") or []),
+                node=node,
+                status="failed",
+                summary="Node execution failed.",
+            ),
+        }
+        if args is not None:
+            update["args"] = args
+        self.raise_validation(update)
 
     @staticmethod
     def append_event(
@@ -188,7 +329,7 @@ class EventStateService:
             messages
         )
         existing_ids: set[str] = {str(item.get("id") or "") for item in cvs}
-        upload_errors: list[ValidationEntryState] = []
+        upload_errors: list[ValidationErrorEntryState] = []
         appended: int = 0
         for upload in (pending or [])[: max(0, MAX_CV_DOCUMENTS - len(cvs))]:
             try:
@@ -202,9 +343,15 @@ class EventStateService:
                     appended += 1
             except Exception as exc:
                 upload_errors.append(
-                    self.validation_entry(
+                    self.validation_error(
                         "CV_TYPE_CHECK",
                         f"CV type is invalid: {type(exc).__name__}.",
+                        input_condition={
+                            "filename": upload.get("name") or upload.get("filename"),
+                            "content_type": upload.get("type")
+                            or upload.get("content_type"),
+                        },
+                        expected_condition={"content_type": "application/pdf"},
                     )
                 )
         if upload_errors:
@@ -286,12 +433,20 @@ class EventStateService:
         jobs: list[dict[str, Any]] = [
             dict(item) for item in (args.get("job") or []) if isinstance(item, dict)
         ]
+        pasted_job_content = self.pasted_job_content(jobs)
         return {
             "timeline": list(state.get("timeline") or []),
             "dependency": self.dependency(dict(state.get("intent") or {}), step),
             "args": {
                 "cv": cvs,
                 "job": jobs,
+                "source": (
+                    "pasted"
+                    if pasted_job_content
+                    else "search"
+                    if not jobs
+                    else "existing"
+                ),
                 "need_to_search": not bool(jobs),
                 "need_to_extract": sum(
                     1
@@ -302,6 +457,16 @@ class EventStateService:
             },
             "validation": dict(state.get("validation") or self.empty_validation()),
         }
+
+    @staticmethod
+    def pasted_job_content(jobs: list[dict[str, Any]]) -> str:
+        for job in jobs:
+            if str(job.get("source") or "") != "pasted":
+                continue
+            content = str(job.get("content") or "").strip()
+            if content:
+                return content
+        return ""
 
     @staticmethod
     def strip_subagent_state(state: dict[str, Any]) -> dict[str, Any]:
@@ -353,10 +518,11 @@ class EventStateService:
             for event in raw_timeline
         ]
         nodes: set[str] = {str(event.get("node") or "") for event in timeline}
+        match_nodes: set[str] = {NODE_MATCH_JOBS, "match_jobs"}
         wanted_cv: set[str] = {str(value) for value in intent.get("cv_ids") or []}
         wanted_job: set[str] = {str(value) for value in intent.get("job_ids") or []}
         visible_cv: list[dict[str, Any]] = []
-        if "match_jobs" not in nodes and nodes & {
+        if not match_nodes.intersection(nodes) and nodes & {
             "extract_cv",
             "review_cv",
             "compare_cvs",
@@ -368,7 +534,7 @@ class EventStateService:
                 and (not wanted_cv or str(item.get("id") or "") in wanted_cv)
             ]
         visible_job: list[dict[str, Any]] = []
-        if "match_jobs" in nodes:
+        if match_nodes.intersection(nodes):
             visible_job = [
                 self._public_job(item)
                 for item in (args.get("job") or [])

@@ -61,6 +61,7 @@ class ChatbotContainer:
         self.hierarchical: HierarchicalPlanningService = HierarchicalPlanningService(
             state=self.state,
             messages=self.messages,
+            events=self.events,
             chat_model=self.chat_model,
         )
 

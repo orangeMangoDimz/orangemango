@@ -7,14 +7,10 @@ from typing import Any
 
 from app.config.const.chatbot import MAX_CV_DOCUMENTS
 from app.config.const.chatbot_errors import (
-    ERROR_CV_COMPARISON_FAILED_PREFIX,
     ERROR_CV_COMPARISON_REQUIRES_TWO_DOCUMENTS,
-    ERROR_CV_EXTRACTION_FAILED,
     ERROR_CV_EXTRACTION_INVALID,
     ERROR_CV_EXTRACTION_REQUIRED_FOR_REVIEW,
-    ERROR_CV_REVIEW_FAILED_PREFIX,
     ERROR_CV_UPLOAD_REQUIRED,
-    STATUS_UNAVAILABLE,
 )
 from app.config.const.chatbot_prompts import COMPARE_CVS_PROMPT, CV_PROFILES_DATA_HEADER
 from app.models.chat_model import ChatModel
@@ -74,39 +70,27 @@ class CvWorkflowService:
                 updated_documents.append(dict(document))
                 continue
             filename: str = str(document.get("filename") or "cv.pdf")
-            try:
-                result: dict[str, Any] = await self._subgraphs.cv_extraction.ainvoke(
-                    {"cv_text": cv_text}
-                )
-                compact: dict[str, Any] = self._projection.compact_cv_result(result)
-                if compact.get("validation_status") != "valid":
-                    updated_documents.append(
-                        {
-                            **document,
-                            "cv_result": compact,
-                            "cv_features": None,
-                        }
-                    )
-                    errors.append(f"{ERROR_CV_EXTRACTION_INVALID}{filename}")
-                    continue
+            result: dict[str, Any] = await self._subgraphs.cv_extraction.ainvoke(
+                {"cv_text": cv_text}
+            )
+            compact: dict[str, Any] = self._projection.compact_cv_result(result)
+            if compact.get("validation_status") != "valid":
                 updated_documents.append(
                     {
                         **document,
                         "cv_result": compact,
-                        "cv_features": compact.get("matching_features"),
-                    }
-                )
-            except Exception as exc:
-                updated_documents.append(
-                    {
-                        **document,
-                        "cv_result": None,
                         "cv_features": None,
                     }
                 )
-                errors.append(
-                    f"{ERROR_CV_EXTRACTION_FAILED}{filename}:{type(exc).__name__}"
-                )
+                errors.append(f"{ERROR_CV_EXTRACTION_INVALID}{filename}")
+                continue
+            updated_documents.append(
+                {
+                    **document,
+                    "cv_result": compact,
+                    "cv_features": compact.get("matching_features"),
+                }
+            )
 
         update: dict[str, Any] = {
             "cv": {
@@ -137,64 +121,31 @@ class CvWorkflowService:
                 ),
             }
 
-        try:
-            result: dict[str, Any] = await self._review_graph.ainvoke(
-                {
-                    "cv_text": (target.get("cv_text") or "").strip(),
-                    "cv_features": target.get("cv_features"),
-                    "target_role": selection.get("review_target_role"),
-                    "review_mode": selection.get("review_mode") or "general",
-                    "review_focus": selection.get("review_focus"),
-                }
-            )
-            review: Any = result.get("cv_review")
-            if not isinstance(review, dict):
-                raise ValueError("CV review graph returned no review result")
-            updated_documents: list[dict[str, Any]] = [
-                {**doc, "cv_review": review}
-                if doc.get("id") == target.get("id")
-                else dict(doc)
-                for doc in documents
-            ]
-            return {
-                "cv": {
-                    "documents": updated_documents,
-                    "review": review,
-                    **self._cvs.cv_needs_extraction_update(updated_documents)["cv"],
-                }
-            }
-        except Exception as exc:
-            review: dict[str, Any] = {
-                "status": STATUS_UNAVAILABLE,
-                "mode": selection.get("review_mode") or "general",
-                "focus": selection.get("review_focus"),
+        result: dict[str, Any] = await self._review_graph.ainvoke(
+            {
+                "cv_text": (target.get("cv_text") or "").strip(),
+                "cv_features": target.get("cv_features"),
                 "target_role": selection.get("review_target_role"),
-                "overall_score": None,
-                "applicable_weight": 0,
-                "criteria": [],
-                "feedback": [],
-                "deterministic_signals": {},
-                "validation_errors": [
-                    f"{ERROR_CV_REVIEW_FAILED_PREFIX}{type(exc).__name__}"
-                ],
+                "review_mode": selection.get("review_mode") or "general",
+                "review_focus": selection.get("review_focus"),
             }
-            updated_documents: list[dict[str, Any]] = [
-                {**doc, "cv_review": review}
-                if doc.get("id") == target.get("id")
-                else dict(doc)
-                for doc in documents
-            ]
-            return {
-                "cv": {
-                    "documents": updated_documents,
-                    "review": review,
-                    **self._cvs.cv_needs_extraction_update(updated_documents)["cv"],
-                },
-                "errors": self._state.state_errors(
-                    state,
-                    [f"{ERROR_CV_REVIEW_FAILED_PREFIX}{type(exc).__name__}"],
-                ),
+        )
+        review: Any = result.get("cv_review")
+        if not isinstance(review, dict):
+            raise ValueError("CV review graph returned no review result")
+        updated_documents: list[dict[str, Any]] = [
+            {**doc, "cv_review": review}
+            if doc.get("id") == target.get("id")
+            else dict(doc)
+            for doc in documents
+        ]
+        return {
+            "cv": {
+                "documents": updated_documents,
+                "review": review,
+                **self._cvs.cv_needs_extraction_update(updated_documents)["cv"],
             }
+        }
 
     async def run_cv_comparison(self, state: ConversationState) -> dict[str, Any]:
         documents: list[dict[str, Any]] = self._cvs.extracted_cv_documents(state)
@@ -218,24 +169,15 @@ class CvWorkflowService:
             }
             for doc in documents[:MAX_CV_DOCUMENTS]
         ]
-        comparer: Any = self._chat_model.structured(CvComparisonResult)
-        try:
-            comparison: CvComparisonResult = await comparer.ainvoke(
-                [
-                    {"role": "system", "content": COMPARE_CVS_PROMPT},
-                    {
-                        "role": "user",
-                        "content": CV_PROFILES_DATA_HEADER
-                        + json.dumps(profiles, ensure_ascii=False),
-                    },
-                ]
-            )
-            return {"cv": {"comparison": comparison.model_dump()}}
-        except Exception as exc:
-            return {
-                "cv": {"comparison": None},
-                "errors": self._state.state_errors(
-                    state,
-                    [f"{ERROR_CV_COMPARISON_FAILED_PREFIX}{type(exc).__name__}"],
-                ),
-            }
+        comparison: CvComparisonResult = await self._chat_model.invoke_structured(
+            CvComparisonResult,
+            [
+                {"role": "system", "content": COMPARE_CVS_PROMPT},
+                {
+                    "role": "user",
+                    "content": CV_PROFILES_DATA_HEADER
+                    + json.dumps(profiles, ensure_ascii=False),
+                },
+            ],
+        )
+        return {"cv": {"comparison": comparison.model_dump()}}

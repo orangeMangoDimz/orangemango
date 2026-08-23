@@ -52,8 +52,11 @@ class CvSubagentGraphBuilder:
             )
         else:
             errors.append(
-                self._container.events.validation_entry(
-                    "CV_PLAN_NODE_CHECK", "CV plan contains an invalid node."
+                self._container.events.validation_error(
+                    "CV_PLAN_NODE_CHECK",
+                    "CV plan contains an invalid node.",
+                    input_condition={"nodes": nodes},
+                    expected_condition={"nodes": sorted(self.ALLOWED_NODES)},
                 )
             )
         if len(nodes) == len(set(nodes)):
@@ -64,8 +67,11 @@ class CvSubagentGraphBuilder:
             )
         else:
             errors.append(
-                self._container.events.validation_entry(
-                    "CV_PLAN_DUPLICATE_CHECK", "CV plan contains duplicate nodes."
+                self._container.events.validation_error(
+                    "CV_PLAN_DUPLICATE_CHECK",
+                    "CV plan contains duplicate nodes.",
+                    input_condition={"nodes": nodes},
+                    expected_condition={"unique": True},
                 )
             )
         known_ids: set[str] = {str(item.get("id") or "") for item in cvs}
@@ -83,8 +89,11 @@ class CvSubagentGraphBuilder:
             )
         else:
             errors.append(
-                self._container.events.validation_entry(
-                    "CV_TARGET_CHECK", "CV targets are missing or invalid."
+                self._container.events.validation_error(
+                    "CV_TARGET_CHECK",
+                    "CV targets are missing or invalid.",
+                    input_condition={"cv_ids": cv_ids},
+                    expected_condition={"cv_ids": sorted(known_ids)},
                 )
             )
         selected: list[dict[str, Any]] = [
@@ -101,10 +110,32 @@ class CvSubagentGraphBuilder:
         if any(not str(item.get("content") or "").strip() for item in selected):
             target_valid = False
             target_message = "Every selected CV requires content."
-        entry = self._container.events.validation_entry(
-            "CV_ACTION_TARGET_CHECK", target_message
-        )
-        (passed if target_valid else errors).append(entry)
+        if target_valid:
+            passed.append(
+                self._container.events.validation_entry(
+                    "CV_ACTION_TARGET_CHECK", target_message
+                )
+            )
+        else:
+            errors.append(
+                self._container.events.validation_error(
+                    "CV_ACTION_TARGET_CHECK",
+                    target_message,
+                    input_condition={
+                        "target_count": len(selected),
+                        "missing_content_ids": [
+                            str(item.get("id") or "")
+                            for item in selected
+                            if not str(item.get("content") or "").strip()
+                        ],
+                    },
+                    expected_condition={
+                        "review_target_count": 1,
+                        "comparison_minimum_target_count": 2,
+                        "content_present": True,
+                    },
+                )
+            )
         need_to_extract: int = sum(
             1
             for item in selected
@@ -123,9 +154,14 @@ class CvSubagentGraphBuilder:
             )
         else:
             errors.append(
-                self._container.events.validation_entry(
+                self._container.events.validation_error(
                     "CV_EXTRACTION_PLAN_CHECK",
                     "CV extraction is required before the requested CV action.",
+                    input_condition={
+                        "need_to_extract": need_to_extract,
+                        "nodes": nodes,
+                    },
+                    expected_condition={"required_node": NODE_EXTRACT_CV},
                 )
             )
         validation = self._container.events.update_validation(
@@ -137,37 +173,27 @@ class CvSubagentGraphBuilder:
 
     async def _plan(self, state: CvSubagentState) -> dict[str, Any]:
         timeline = list(state.get("timeline") or [])
-        try:
-            update: dict[str, Any] = await self._container.hierarchical.cv_plan_node(
-                state
-            )
-            planned: CvSubagentState = self._validate_plan({**state, **update})
-            failed: bool = bool((planned.get("validation") or {}).get("errors"))
-            return {
-                **update,
-                "args": dict(planned.get("args") or {}),
-                "validation": dict(planned.get("validation") or {}),
-                "timeline": self._container.events.append_event(
-                    timeline,
-                    node=NODE_CV_PLANNER,
-                    status="failed" if failed else "success",
-                    summary=(
-                        "CV planning failed validation."
-                        if failed
-                        else "CV execution plan created."
-                    ),
+        update: dict[str, Any] = await self._container.hierarchical.cv_plan_node(state)
+        planned: CvSubagentState = self._validate_plan({**state, **update})
+        failed: bool = bool((planned.get("validation") or {}).get("errors"))
+        result: dict[str, Any] = {
+            **update,
+            "args": dict(planned.get("args") or {}),
+            "validation": dict(planned.get("validation") or {}),
+            "timeline": self._container.events.append_event(
+                timeline,
+                node=NODE_CV_PLANNER,
+                status="failed" if failed else "success",
+                summary=(
+                    "CV planning failed validation."
+                    if failed
+                    else "CV execution plan created."
                 ),
-            }
-        except Exception as exc:
-            return {
-                "plan": [],
-                "timeline": self._container.events.append_event(
-                    timeline,
-                    node=NODE_CV_PLANNER,
-                    status="failed",
-                    summary=f"CV planning failed: {type(exc).__name__}.",
-                ),
-            }
+            ),
+        }
+        if failed:
+            self._container.events.raise_validation(result)
+        return result
 
     def _conversation_state(self, state: CvActionState) -> dict[str, Any]:
         args: dict[str, Any] = dict(state.get("args") or {})
@@ -229,13 +255,21 @@ class CvSubagentGraphBuilder:
             self._conversation_state(state)  # type: ignore[arg-type]
         )
         failures: list[str] = list(update.get("errors") or [])
+        args: dict[str, Any] = self._updated_args(state, update)
+        if failures:
+            self._container.events.raise_execution_failure(
+                state,
+                node=NODE_EXTRACT_CV,
+                failure_count=len(failures),
+                args=args,
+            )
         return {
-            "args": self._updated_args(state, update),
+            "args": args,
             "timeline": self._container.events.append_event(
                 list(state.get("timeline") or []),
                 node=NODE_EXTRACT_CV,
-                status="failed" if failures else "success",
-                summary=failures[-1] if failures else "CV extraction completed.",
+                status="success",
+                summary="CV extraction completed.",
             ),
         }
 
@@ -244,13 +278,21 @@ class CvSubagentGraphBuilder:
             self._conversation_state(state)  # type: ignore[arg-type]
         )
         failures: list[str] = list(update.get("errors") or [])
+        args: dict[str, Any] = self._updated_args(state, update)
+        if failures:
+            self._container.events.raise_execution_failure(
+                state,
+                node=NODE_REVIEW_CV,
+                failure_count=len(failures),
+                args=args,
+            )
         return {
-            "args": self._updated_args(state, update),
+            "args": args,
             "timeline": self._container.events.append_event(
                 list(state.get("timeline") or []),
                 node=NODE_REVIEW_CV,
-                status="failed" if failures else "success",
-                summary=failures[-1] if failures else "CV review completed.",
+                status="success",
+                summary="CV review completed.",
             ),
         }
 
@@ -260,6 +302,12 @@ class CvSubagentGraphBuilder:
         )
         failures: list[str] = list(update.get("errors") or [])
         comparison: Any = (update.get("cv") or {}).get("comparison")
+        if failures or not isinstance(comparison, dict):
+            self._container.events.raise_execution_failure(
+                state,
+                node=NODE_COMPARE_CVS,
+                failure_count=len(failures) or 1,
+            )
         args: dict[str, Any] | None = None
         if isinstance(comparison, dict):
             args = {
@@ -270,12 +318,8 @@ class CvSubagentGraphBuilder:
             "timeline": self._container.events.append_event(
                 list(state.get("timeline") or []),
                 node=NODE_COMPARE_CVS,
-                status=(
-                    "failed"
-                    if failures or not isinstance(comparison, dict)
-                    else "success"
-                ),
-                summary=failures[-1] if failures else "CV comparison completed.",
+                status="success",
+                summary="CV comparison completed.",
                 args=args,
             )
         }
@@ -300,6 +344,10 @@ class CvSubagentGraphBuilder:
 
     def build(self) -> Any:
         builder: StateGraph = StateGraph(CvSubagentState)
+        builder.set_node_defaults(
+            retry_policy=self._container.events.retry_policy(),
+            error_handler=self._container.events.handle_node_error,
+        )
         builder.add_node(NODE_CV_PLANNER, self._plan)
         builder.add_node(NODE_EXTRACT_CV, self._extract, input_schema=CvActionState)
         builder.add_node(NODE_REVIEW_CV, self._review, input_schema=CvActionState)

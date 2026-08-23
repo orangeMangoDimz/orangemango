@@ -8,9 +8,7 @@ from typing import Any
 from app.config.const.chatbot_errors import (
     ERROR_CV_FEATURES_REQUIRED_FOR_MATCHING,
     ERROR_JOB_EXTRACTION_FAILED,
-    ERROR_JOB_SCRAPING_FAILED,
     ERROR_JOB_TARGETS_MISSING_FOR_MATCHING,
-    ERROR_MATCHING_FAILED,
     ERROR_PASTED_JOB_DESCRIPTION_MISSING,
     ERROR_PASTED_JOB_EXTRACTION_FAILED,
     JOB_CARD_PASTED_SITE,
@@ -70,70 +68,43 @@ class JobWorkflowService:
             for item in (self._state.jobs_bucket(state).get("results") or [])
             if isinstance(item, dict)
         ]
-        try:
-            tool: Any = await self._scraper.scrape_jobs_tool()
-            request: dict[str, Any] = dict(
-                self._state.jobs_bucket(state).get("scrape_request") or {}
-            )
-            raw: Any = await tool.ainvoke(
-                self._parser.filter_scrape_args(tool, request)
-            )
-            compact: dict[str, Any] = self._parser.compact_scrape_response(raw)
-            job_results: list[dict[str, Any]]
-            extraction_errors: list[str]
-            job_results, extraction_errors = await self.extract_job_cards(
-                compact["cards"], request
-            )
-            return {
-                "jobs": {
-                    "scrape_total": compact["total"],
-                    "scrape_truncated": compact["truncated"],
-                    "results": JobKeyUtils.merge_job_results(
-                        existing_results, job_results
-                    ),
-                    "active_job_keys": [
-                        JobKeyUtils.job_selection_key(item, index)
-                        for index, item in enumerate(job_results)
-                    ],
-                    "matches": [],
-                },
-                "errors": self._state.state_errors(
-                    state,
-                    compact["errors"] + extraction_errors,
-                ),
-            }
-        except Exception as exc:
-            return {
-                "jobs": {
-                    "scrape_total": 0,
-                    "scrape_truncated": False,
-                    "active_job_keys": [],
-                    "matches": [],
-                },
-                "errors": self._state.state_errors(
-                    state,
-                    [f"{ERROR_JOB_SCRAPING_FAILED}{type(exc).__name__}"],
-                ),
-            }
+        tool: Any = await self._scraper.scrape_jobs_tool()
+        request: dict[str, Any] = dict(
+            self._state.jobs_bucket(state).get("scrape_request") or {}
+        )
+        raw: Any = await tool.ainvoke(self._parser.filter_scrape_args(tool, request))
+        compact: dict[str, Any] = self._parser.compact_scrape_response(raw)
+        job_results: list[dict[str, Any]]
+        extraction_errors: list[str]
+        job_results, extraction_errors = await self.extract_job_cards(
+            compact["cards"], request
+        )
+        return {
+            "jobs": {
+                "scrape_total": compact["total"],
+                "scrape_truncated": compact["truncated"],
+                "results": JobKeyUtils.merge_job_results(existing_results, job_results),
+                "active_job_keys": [
+                    JobKeyUtils.job_selection_key(item, index)
+                    for index, item in enumerate(job_results)
+                ],
+                "matches": [],
+            },
+            "errors": self._state.state_errors(
+                state,
+                compact["errors"] + extraction_errors,
+            ),
+        }
 
     async def run_one_job_agent(
         self,
         card: dict[str, Any],
         request: dict[str, Any] | None,
     ) -> dict[str, Any]:
-        try:
-            result: dict[str, Any] = await self._subgraphs.job_extraction.ainvoke(
-                {"scraped_job": self.scrape_payload_from_card(card, request)}
-            )
-            return self._projection.compact_job_result(card, result)
-        except Exception as exc:
-            return {
-                "job_card": card,
-                "matching_features": None,
-                "validation_status": "invalid",
-                "validation_errors": [f"{type(exc).__name__}: {exc}"],
-                "warnings": [],
-            }
+        result: dict[str, Any] = await self._subgraphs.job_extraction.ainvoke(
+            {"scraped_job": self.scrape_payload_from_card(card, request)}
+        )
+        return self._projection.compact_job_result(card, result)
 
     def pasted_job_card(self, text: str) -> dict[str, Any]:
         return {
@@ -241,55 +212,30 @@ class JobWorkflowService:
             for index, item in enumerate(job_results)
             if isinstance(item, dict)
         }
-        errors: list[str] = []
-
         matches: list[dict[str, Any]] = []
         for document in usable_cvs:
             cv_result: Any = document.get("cv_result")
             cv_id: str = str(document.get("id") or "")
             cv_filename: str = str(document.get("filename") or "cv.pdf")
             for item in selected_jobs:
-                job_title: str = str(item["job_card"].get("title") or "job")
-                try:
-                    result: dict[
-                        str, Any
-                    ] = await self._subgraphs.matching_score.ainvoke(
-                        {"cv_result": cv_result, "job_result": item}
-                    )
-                    score: Any = result.get("score")
-                    if score is not None:
-                        matches.append(
-                            {
-                                "cv_id": cv_id,
-                                "cv_filename": cv_filename,
-                                "job_key": job_key_by_id.get(
-                                    id(item),
-                                    JobKeyUtils.job_selection_key(item, 0),
-                                ),
-                                "job_card": item["job_card"],
-                                "score": score,
-                            }
-                        )
-                except Exception as exc:
-                    errors.append(
-                        f"{ERROR_MATCHING_FAILED}{cv_filename}:{job_title}:{type(exc).__name__}"
-                    )
-                    matches.append(
-                        {
-                            "cv_id": cv_id,
-                            "cv_filename": cv_filename,
-                            "job_key": job_key_by_id.get(
-                                id(item),
-                                JobKeyUtils.job_selection_key(item, 0),
-                            ),
-                            "job_card": item["job_card"],
-                            "score": {
-                                "fit_verdict": "unknown",
-                                "verdict_reason_code": "ASSESSMENT_UNAVAILABLE",
-                                "review_reason_codes": [],
-                            },
-                        }
-                    )
+                result: dict[str, Any] = await self._subgraphs.matching_score.ainvoke(
+                    {"cv_result": cv_result, "job_result": item}
+                )
+                score: Any = result.get("score")
+                if score is None:
+                    raise ValueError("Matching score graph returned no score")
+                matches.append(
+                    {
+                        "cv_id": cv_id,
+                        "cv_filename": cv_filename,
+                        "job_key": job_key_by_id.get(
+                            id(item),
+                            JobKeyUtils.job_selection_key(item, 0),
+                        ),
+                        "job_card": item["job_card"],
+                        "score": score,
+                    }
+                )
 
         matches.sort(
             key=lambda item: (
@@ -300,5 +246,5 @@ class JobWorkflowService:
         )
         return {
             "jobs": {"matches": matches, "pending_match": None},
-            "errors": self._state.state_errors(state, errors),
+            "errors": self._state.state_errors(state, []),
         }

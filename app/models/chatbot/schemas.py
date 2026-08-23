@@ -13,15 +13,18 @@ from app.models.chatbot.literals import (
     CvAction,
     CvTargetScope,
     GoalName,
-    JobAction,
     JobResponse,
     JobSource,
     JobTargetScope,
     JobTask,
     ParentTarget,
+    PastedAndMatchJobAction,
+    PastedJobAction,
     ReviewMode,
     RoleSource,
     RouteName,
+    SearchAndMatchJobAction,
+    SearchJobAction,
 )
 
 
@@ -45,8 +48,20 @@ class CvPlanStep(PlanStep):
     node: CvAction
 
 
-class JobPlanStep(PlanStep):
-    node: JobAction
+class SearchJobPlanStep(PlanStep):
+    node: SearchJobAction
+
+
+class SearchAndMatchJobPlanStep(PlanStep):
+    node: SearchAndMatchJobAction
+
+
+class PastedJobPlanStep(PlanStep):
+    node: PastedJobAction
+
+
+class PastedAndMatchJobPlanStep(PlanStep):
+    node: PastedAndMatchJobAction
 
 
 class ParentIntent(BaseModel):
@@ -76,15 +91,29 @@ class CvPlan(BaseModel):
 class JobPlan(BaseModel):
     """End-to-end job-domain plan selected inside the job subagent."""
 
-    plan: list[JobPlanStep] = Field(min_length=1, max_length=3)
-    source: JobSource = "none"
+    plan: list[PlanStep] = Field(min_length=1, max_length=3)
     response: JobResponse = "none"
     refresh: bool = False
     cv_ids: list[str] = Field(default_factory=list, max_length=MAX_CV_DOCUMENTS)
     job_ids: list[str] = Field(default_factory=list, max_length=20)
     search: ScrapeRequest = Field(default_factory=ScrapeRequest)
-    pasted_content: str | None = None
     show_score: bool = False
+
+
+class SearchJobPlan(JobPlan):
+    plan: list[SearchJobPlanStep] = Field(min_length=1, max_length=1)
+
+
+class SearchAndMatchJobPlan(JobPlan):
+    plan: list[SearchAndMatchJobPlanStep] = Field(min_length=1, max_length=2)
+
+
+class PastedJobPlan(JobPlan):
+    plan: list[PastedJobPlanStep] = Field(min_length=1, max_length=1)
+
+
+class PastedAndMatchJobPlan(JobPlan):
+    plan: list[PastedAndMatchJobPlanStep] = Field(min_length=1, max_length=2)
 
 
 class RouteDecision(BaseModel):

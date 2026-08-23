@@ -21,6 +21,10 @@ from app.models.chatbot.schemas import (
     ParentIntent,
     ParentPlan,
     ParentPlanStep,
+    PastedAndMatchJobPlan,
+    PastedJobPlan,
+    SearchAndMatchJobPlan,
+    SearchJobPlan,
 )
 from app.models.chatbot.state import (
     ConversationState,
@@ -30,6 +34,7 @@ from app.models.chatbot.state import (
 from app.repositories.chatbot.conversation_state_repository import (
     ConversationStateRepository,
 )
+from app.services.chatbot.event_state_service import EventStateService
 from app.services.chatbot.message_reader import MessageReader
 
 
@@ -41,10 +46,12 @@ class HierarchicalPlanningService:
         *,
         state: ConversationStateRepository,
         messages: MessageReader,
+        events: EventStateService,
         chat_model: ChatModel,
     ) -> None:
         self._state = state
         self._messages = messages
+        self._events = events
         self._chat_model = chat_model
 
     async def parent_plan_node(self, state: ConversationState) -> dict[str, Any]:
@@ -94,8 +101,8 @@ class HierarchicalPlanningService:
                 if self._messages.message_text(message)
             ],
         }
-        planner: Any = self._chat_model.structured(ParentPlan)
-        plan: ParentPlan = await planner.ainvoke(
+        plan: ParentPlan = await self._chat_model.invoke_structured(
+            ParentPlan,
             [
                 {"role": "system", "content": PARENT_PLANNER_PROMPT},
                 {
@@ -103,7 +110,7 @@ class HierarchicalPlanningService:
                     "content": PARENT_PLANNER_DATA_HEADER
                     + json.dumps(context, ensure_ascii=False),
                 },
-            ]
+            ],
         )
         return plan.model_dump()
 
@@ -125,8 +132,8 @@ class HierarchicalPlanningService:
             ],
             "need_to_extract": int(args.get("need_to_extract") or 0),
         }
-        planner: Any = self._chat_model.structured(CvPlan)
-        result: CvPlan = await planner.ainvoke(
+        result: CvPlan = await self._chat_model.invoke_structured(
+            CvPlan,
             [
                 {"role": "system", "content": CV_PLANNER_PROMPT},
                 {
@@ -134,7 +141,7 @@ class HierarchicalPlanningService:
                     "content": CV_PLANNER_DATA_HEADER
                     + json.dumps(context, ensure_ascii=False),
                 },
-            ]
+            ],
         )
         payload: dict[str, Any] = result.model_dump()
         return {
@@ -142,9 +149,37 @@ class HierarchicalPlanningService:
             "args": {**args, **payload},
         }
 
-    async def job_plan_node(self, state: JobSubagentState) -> dict[str, Any]:
+    @staticmethod
+    def _job_planner_state(
+        state: JobSubagentState,
+    ) -> tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]]]:
         args: dict[str, Any] = dict(state.get("args") or {})
         dependency: dict[str, Any] = dict(state.get("dependency") or {})
+        jobs: list[dict[str, Any]] = [
+            item for item in (args.get("job") or []) if isinstance(item, dict)
+        ]
+        return args, dependency, jobs
+
+    @staticmethod
+    def _job_summary(item: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "id": item.get("id"),
+            "title": item.get("title"),
+            "company": item.get("company"),
+            "validation_status": item.get("validation_status"),
+            "source": item.get("source"),
+            "has_content": bool(str(item.get("content") or "").strip()),
+        }
+
+    def _job_planner_context(
+        self,
+        *,
+        args: dict[str, Any],
+        dependency: dict[str, Any],
+        jobs: list[dict[str, Any]],
+    ) -> tuple[dict[str, Any], bool, bool]:
+        has_cv = bool(args.get("cv"))
+        pasted_job_available = bool(self._events.pasted_job_content(jobs))
         context: dict[str, Any] = {
             "dependency": dependency,
             "cv": [
@@ -156,21 +191,57 @@ class HierarchicalPlanningService:
                 for item in (args.get("cv") or [])
                 if isinstance(item, dict)
             ],
-            "job": [
-                {
-                    "id": item.get("id"),
-                    "title": item.get("title"),
-                    "company": item.get("company"),
-                    "validation_status": item.get("validation_status"),
-                }
-                for item in (args.get("job") or [])
-                if isinstance(item, dict)
-            ],
+            "job": [self._job_summary(item) for item in jobs],
+            "pasted_job_available": pasted_job_available,
+            "cv_available": has_cv,
             "need_to_search": bool(args.get("need_to_search")),
             "need_to_extract": int(args.get("need_to_extract") or 0),
         }
-        planner: Any = self._chat_model.structured(JobPlan)
-        result: JobPlan = await planner.ainvoke(
+        return context, has_cv, pasted_job_available
+
+    @staticmethod
+    def _job_plan_schema(
+        *,
+        has_cv: bool,
+        pasted_job_available: bool,
+    ) -> type[JobPlan]:
+        if pasted_job_available:
+            return PastedAndMatchJobPlan if has_cv else PastedJobPlan
+        return SearchAndMatchJobPlan if has_cv else SearchJobPlan
+
+    @staticmethod
+    def _merge_job_plan(
+        *,
+        args: dict[str, Any],
+        result: JobPlan,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = result.model_dump()
+        search: dict[str, Any] = dict(payload.pop("search") or {})
+        return {
+            "plan": payload.pop("plan"),
+            "args": {**args, **payload, "search": search},
+        }
+
+    async def job_plan_node(self, state: JobSubagentState) -> dict[str, Any]:
+        # [1] Read current planner state
+        args, dependency, jobs = self._job_planner_state(state)
+
+        # [2] Build constrained planner context
+        context, has_cv, pasted_job_available = self._job_planner_context(
+            args=args,
+            dependency=dependency,
+            jobs=jobs,
+        )
+
+        # [3] Select the allowed action schema
+        plan_schema = self._job_plan_schema(
+            has_cv=has_cv,
+            pasted_job_available=pasted_job_available,
+        )
+
+        # [4] Ask the LLM for the plan
+        result: JobPlan = await self._chat_model.invoke_structured(
+            plan_schema,
             [
                 {"role": "system", "content": JOB_PLANNER_PROMPT},
                 {
@@ -178,11 +249,8 @@ class HierarchicalPlanningService:
                     "content": JOB_PLANNER_DATA_HEADER
                     + json.dumps(context, ensure_ascii=False),
                 },
-            ]
+            ],
         )
-        payload: dict[str, Any] = result.model_dump()
-        search: dict[str, Any] = dict(payload.pop("search") or {})
-        return {
-            "plan": payload.pop("plan"),
-            "args": {**args, **payload, "search": search},
-        }
+
+        # [5] Merge planner output into state
+        return self._merge_job_plan(args=args, result=result)

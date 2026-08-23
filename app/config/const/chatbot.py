@@ -53,6 +53,7 @@ ENV_CONTEXT_PROMPT_RESERVE_TOKENS: str = "OPENAI_CONTEXT_PROMPT_RESERVE_TOKENS"
 
 # [Workflow limits]
 MAX_AGENT_ACTIONS: int = 4
+MAX_GRAPH_RECURSION_LIMIT: int = 25
 MAX_CV_DOCUMENTS: int = 5
 MAX_ACTION_RESULT_CHARS: int = 6000
 PDF_UPLOAD_MARKER: str = "[PDF CV uploaded separately]"
@@ -71,8 +72,8 @@ NODE_CV_PLANNER: str = "cv_planner"
 
 # [Job subagent nodes]
 NODE_SCRAPE_JOBS: str = "scrape_jobs"
-NODE_EXTRACT_PASTED_JOB: str = "extract_job"
-NODE_MATCH_JOBS: str = "match_jobs"
+NODE_EXTRACT_PASTED_JOB: str = "extract_pasted_job"
+NODE_MATCH_JOBS: str = "match_jobs_result_with_user_cv"
 NODE_JOB_PLANNER: str = "job_planner"
 
 # [Route and action names]

@@ -14,6 +14,7 @@ from app.config.const.api_res import (
     MESSAGE_STATUS_COMPLETED,
     MESSAGE_STATUS_FAILED,
 )
+from app.config.const.chatbot import MAX_GRAPH_RECURSION_LIMIT
 from app.data.schema.response import AcceptedMessageResponse
 from app.db.session import Database, postgres_checkpointer_url
 from app.graph.chatbot.graph import build_graph
@@ -304,7 +305,10 @@ class ChatService:
         # Call the LLM uisng existing graph with langgraph
         async for mode, payload in self._repository.graph.astream(
             graph_input,
-            config={"configurable": {"thread_id": thread_id}},
+            config={
+                "configurable": {"thread_id": thread_id},
+                "recursion_limit": MAX_GRAPH_RECURSION_LIMIT,
+            },
             stream_mode=["messages", "updates"],
             version="v1",
             durability="sync",
