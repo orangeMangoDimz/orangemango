@@ -168,6 +168,29 @@ class JobSubagentGraphBuilder:
                         expected_condition={"minimum_keyword_count": 1},
                     )
                 )
+        expected_task_nodes: list[str] = [
+            str(step.node)
+            for step in self._container.hierarchical.plan_for_job_task(
+                {"task": args.get("task")},
+                args,
+            )
+        ]
+        if nodes == expected_task_nodes:
+            passed.append(
+                self._container.events.validation_entry(
+                    "JOB_PLAN_TASK_CHECK",
+                    "Job plan matches the current task.",
+                )
+            )
+        else:
+            errors.append(
+                self._container.events.validation_error(
+                    "JOB_PLAN_TASK_CHECK",
+                    "Job plan does not match the current task.",
+                    input_condition={"nodes": nodes},
+                    expected_condition={"nodes": expected_task_nodes},
+                )
+            )
         if NODE_EXTRACT_PASTED_JOB in nodes:
             pasted_job_content = self._container.events.pasted_job_content(
                 [item for item in (args.get("job") or []) if isinstance(item, dict)]

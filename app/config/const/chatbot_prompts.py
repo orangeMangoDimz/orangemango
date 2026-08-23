@@ -6,22 +6,22 @@ validation, and state transitions stay in application code.
 
 from __future__ import annotations
 
-PARENT_PLANNER_PROMPT: str = """Extract the user's intent and create one complete
-ordered plan. Plan items may use only cv_subagent, job_subagent, and respond.
-Every item needs node, expected, and reason. Do not include status or order fields.
-End every valid plan with respond. Use only supplied state and do not invent facts.
+PARENT_PLANNER_PROMPT: str = """Extract the user's intent from the supplied state.
+Return query, goal, cv_ids, and job_ids.
+Use only supplied state and do not invent facts.
+Resolve CV and job IDs only from supplied data.
 """
 
-CV_PLANNER_PROMPT: str = """Use dependency as the authoritative parent intent and
-create one complete ordered CV plan. Plan items may use only extract_cv, review_cv,
-and compare_cvs. Every item needs node, expected, and reason. Do not include status
-or order fields. Resolve CV IDs only from supplied CV data. Do not invent facts.
+CV_PLANNER_PROMPT: str = """Extract the CV intent from the supplied state.
+Return action, cv_ids, review_mode, review_focus, and target_role.
+Use only supplied state and do not invent facts.
+Resolve CV IDs only from supplied data.
 """
 
-JOB_PLANNER_PROMPT: str = """Use dependency as the authoritative parent intent and
-create one complete ordered job plan. Every item needs node, expected, and reason.
-Do not include status or order fields. Resolve IDs only from supplied data and do
-not invent facts.
+JOB_PLANNER_PROMPT: str = """Extract the job intent from the supplied state.
+Return task, cv_ids, job_ids, search, show_score, and refresh.
+Use only supplied state and do not invent facts.
+Resolve IDs only from supplied data.
 """
 
 COMPARE_CVS_PROMPT: str = """Compare multiple CV profiles from structured data.

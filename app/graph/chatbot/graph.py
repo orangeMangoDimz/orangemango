@@ -43,6 +43,7 @@ class ChatbotGraphBuilder:
             "PARENT_PLAN_RESPONSE_CHECK",
             "PARENT_PLAN_LIMIT_CHECK",
             "PARENT_INTENT_TARGET_CHECK",
+            "PARENT_PLAN_GOAL_CHECK",
             "PARENT_ERROR_ROUTE_CHECK",
         }
     )
@@ -164,6 +165,26 @@ class ChatbotGraphBuilder:
                     },
                 )
             )
+        expected_goal_nodes: list[str] = [
+            str(step.node)
+            for step in self._container.hierarchical.plan_for_goal(intent, args)
+        ]
+        if not incoming_errors and nodes == expected_goal_nodes:
+            passed.append(
+                self._container.events.validation_entry(
+                    "PARENT_PLAN_GOAL_CHECK",
+                    "Parent plan matches the current goal.",
+                )
+            )
+        elif not incoming_errors:
+            errors.append(
+                self._container.events.validation_error(
+                    "PARENT_PLAN_GOAL_CHECK",
+                    "Parent plan does not match the current goal.",
+                    input_condition={"nodes": nodes},
+                    expected_condition={"nodes": expected_goal_nodes},
+                )
+            )
         dependency_errors: list[dict[str, Any]] = [
             entry
             for entry in incoming_errors
@@ -218,48 +239,102 @@ class ChatbotGraphBuilder:
             for item in (state.get("args") or {}).get("cv") or []
         )
 
-    async def _parent_planner(
-        self,
-        state: ParentPlannerInputState,
-    ) -> dict[str, Any]:
-        timeline: list[dict[str, Any]] = [
+    @staticmethod
+    def _timeline(state: ParentPlannerInputState) -> list[dict[str, Any]]:
+        return [
             dict(event)
             for event in state.get("timeline") or []
             if isinstance(event, dict)
         ]
-        continuation: bool = bool(
+
+    @staticmethod
+    def _child_just_finished(timeline: list[dict[str, Any]]) -> bool:
+        return bool(
             timeline
             and timeline[-1].get("node") in {NODE_CV_SUBAGENT, NODE_JOB_SUBAGENT}
         )
-        prepared: dict[str, Any] = (
-            {}
-            if continuation
-            else self._container.events.prepare_parent_turn(
-                state  # type: ignore[arg-type]
-            )
+
+    def _new_message_updates(
+        self,
+        state: ParentPlannerInputState,
+    ) -> dict[str, Any]:
+        return self._container.events.prepare_parent_turn(
+            state  # type: ignore[arg-type]
         )
-        planning_state: ConversationState = {**state, **prepared}
-        if self._cv_features_ready(planning_state):
-            planning_state["validation"] = (
-                self._container.events.remove_validation_error(
-                    planning_state.get("validation"),
-                    ERROR_JOB_CV_FEATURES_REQUIRED,
-                )
-            )
-        update: dict[str, Any] = await self._container.hierarchical.parent_plan_node(
-            planning_state
-        )
-        planned: ConversationState = self._validate_parent_plan(
-            {**planning_state, **update}
-        )
+
+    def _drop_old_cv_error(
+        self,
+        current: ConversationState,
+    ) -> ConversationState:
+        if not self._cv_features_ready(current):
+            return current
+        return {
+            **current,
+            "validation": self._container.events.remove_validation_error(
+                current.get("validation"),
+                ERROR_JOB_CV_FEATURES_REQUIRED,
+            ),
+        }
+
+    def _ready_state(
+        self,
+        state: ParentPlannerInputState,
+        from_child: bool,
+    ) -> tuple[ConversationState, dict[str, Any]]:
+        writes: dict[str, Any] = {} if from_child else self._new_message_updates(state)
+        current = self._drop_old_cv_error({**state, **writes})
+        return current, writes
+
+    @staticmethod
+    def _can_reuse_plan(
+        from_child: bool,
+        timeline: list[dict[str, Any]],
+        current: ConversationState,
+    ) -> bool:
+        if not from_child:
+            return False
+        if timeline[-1].get("status") != "success":
+            return False
+        if not current.get("plan"):
+            return False
+        return not (current.get("validation") or {}).get("errors")
+
+    def _reuse_plan(
+        self,
+        current: ConversationState,
+    ) -> dict[str, Any]:
+        return {
+            "intent": dict(current.get("intent") or {}),
+            "plan": list(current.get("plan") or []),
+            "validation": dict(current.get("validation") or {}),
+            "timeline": self._container.events.append_event(
+                list(current.get("timeline") or []),
+                node=NODE_PARENT_PLANNER,
+                status="success",
+                summary="Parent plan continued.",
+            ),
+        }
+
+    def _plan_failed(self, planned: ConversationState) -> bool:
         error_codes: set[str] = {
             str(entry.get("code") or "")
             for entry in (planned.get("validation") or {}).get("errors") or []
         }
-        failed: bool = bool(error_codes & self.PARENT_VALIDATION_CODES)
+        return bool(error_codes & self.PARENT_VALIDATION_CODES)
+
+    def _plan_result(
+        self,
+        *,
+        current: ConversationState,
+        writes: dict[str, Any],
+        llm_plan: dict[str, Any],
+        planned: ConversationState,
+        from_child: bool,
+        failed: bool,
+    ) -> dict[str, Any]:
         query: str = str((planned.get("intent") or {}).get("query") or "")
         result_timeline = self._container.events.append_event(
-            list(planning_state.get("timeline") or []),
+            list(current.get("timeline") or []),
             node=NODE_PARENT_PLANNER,
             status="failed" if failed else "success",
             summary=(
@@ -269,16 +344,47 @@ class ChatbotGraphBuilder:
             ),
         )
         result: dict[str, Any] = {
-            **prepared,
-            **update,
+            **writes,
+            **llm_plan,
             "validation": dict(planned.get("validation") or {}),
             "timeline": result_timeline
-            if continuation
+            if from_child
             else Overwrite(value=result_timeline),
         }
         if failed:
             self._container.events.raise_validation(result)
         return result
+
+    async def _ask_for_plan(
+        self,
+        current: ConversationState,
+        writes: dict[str, Any],
+        from_child: bool,
+    ) -> dict[str, Any]:
+        llm_plan: dict[str, Any] = await self._container.hierarchical.parent_plan_node(
+            current
+        )
+        planned: ConversationState = self._validate_parent_plan({**current, **llm_plan})
+        failed: bool = self._plan_failed(planned)
+        return self._plan_result(
+            current=current,
+            writes=writes,
+            llm_plan=llm_plan,
+            planned=planned,
+            from_child=from_child,
+            failed=failed,
+        )
+
+    async def _parent_planner(
+        self,
+        state: ParentPlannerInputState,
+    ) -> dict[str, Any]:
+        timeline = self._timeline(state)
+        from_child = self._child_just_finished(timeline)
+        current, writes = self._ready_state(state, from_child)
+        if self._can_reuse_plan(from_child, timeline, current):
+            return self._reuse_plan(current)
+        return await self._ask_for_plan(current, writes, from_child)
 
     async def _respond(
         self,
@@ -359,10 +465,22 @@ class ChatbotGraphBuilder:
 
         def next_parent_step(state: ConversationState) -> str | Send:
             plan: list[PlanStepState] = list(state.get("plan") or [])
-            if plan:
-                step: PlanStepState = plan[0]
+            completed: set[str] = {
+                str(event.get("node") or "")
+                for event in state.get("timeline") or []
+                if isinstance(event, dict) and event.get("status") == "success"
+            }
+            for step in plan:
                 node: str = str(step.get("node") or "")
+                if node in completed:
+                    continue
                 if node == NODE_CV_SUBAGENT:
+                    if not any(
+                        isinstance(item, dict)
+                        and str(item.get("content") or "").strip()
+                        for item in (state.get("args") or {}).get("cv") or []
+                    ):
+                        return self._respond_send(state)
                     return Send(
                         NODE_CV_SUBAGENT, self._container.events.cv_input(state, step)
                     )

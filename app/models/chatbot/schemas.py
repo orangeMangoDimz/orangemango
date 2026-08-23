@@ -13,18 +13,17 @@ from app.models.chatbot.literals import (
     CvAction,
     CvTargetScope,
     GoalName,
+    JobPlanAction,
+    JobPlannerTask,
     JobResponse,
     JobSource,
     JobTargetScope,
     JobTask,
     ParentTarget,
-    PastedAndMatchJobAction,
-    PastedJobAction,
     ReviewMode,
     RoleSource,
     RouteName,
-    SearchAndMatchJobAction,
-    SearchJobAction,
+    SingleCvAction,
 )
 
 
@@ -41,58 +40,101 @@ class PlanStep(BaseModel):
 
 
 class ParentPlanStep(PlanStep):
-    node: ParentTarget
+    node: ParentTarget = Field(
+        description=(
+            "Use cv_subagent for CV work, job_subagent for job work, and respond "
+            "for the final reply."
+        )
+    )
 
 
 class CvPlanStep(PlanStep):
-    node: CvAction
+    node: CvAction = Field(
+        description=(
+            "Use extract_cv to prepare CV features. Use review_cv to review one "
+            "prepared CV. Use compare_cvs to compare two or more prepared CVs."
+        )
+    )
 
 
-class SearchJobPlanStep(PlanStep):
-    node: SearchJobAction
-
-
-class SearchAndMatchJobPlanStep(PlanStep):
-    node: SearchAndMatchJobAction
-
-
-class PastedJobPlanStep(PlanStep):
-    node: PastedJobAction
-
-
-class PastedAndMatchJobPlanStep(PlanStep):
-    node: PastedAndMatchJobAction
+class JobPlanStep(PlanStep):
+    node: JobPlanAction = Field(
+        description=(
+            "Use scrape_jobs to search for jobs. Use extract_pasted_job to extract "
+            "pasted job content. Use match_jobs_result_with_user_cv only to match "
+            "jobs against prepared CV data."
+        )
+    )
 
 
 class ParentIntent(BaseModel):
     query: str = Field(min_length=1, max_length=12000)
-    goal: str = Field(min_length=1, max_length=300)
+    goal: GoalName = Field(
+        description=(
+            "review_cv when the user wants a CV reviewed. "
+            "compare_cvs when the user wants two or more CVs compared. "
+            "find_job when the user wants a job search or a list of openings "
+            "and is not asking which jobs fit them. "
+            "match_job when the user wants jobs matched, scored, or recommended "
+            "against a CV, including suitability, fit, or jobs for them. "
+            "general_question for every other request, including a CV upload "
+            "with no review or job request."
+        )
+    )
     cv_ids: list[str] = Field(default_factory=list, max_length=MAX_CV_DOCUMENTS)
     job_ids: list[str] = Field(default_factory=list, max_length=20)
 
 
 class ParentPlan(BaseModel):
-    """End-to-end high-level plan owned by the parent graph."""
+    """Assembled parent intent plus the app-built node list."""
 
     intent: ParentIntent
     plan: list[ParentPlanStep] = Field(min_length=1, max_length=3)
 
 
-class CvPlan(BaseModel):
-    """End-to-end CV-domain plan selected inside the CV subagent."""
-
-    plan: list[CvPlanStep] = Field(min_length=1, max_length=3)
+class CvIntent(BaseModel):
+    action: CvAction = Field(
+        description=(
+            "extract_cv when the parent asked to prepare CV features, including "
+            "job search or match prep. "
+            "review_cv when the parent asked to review a CV. "
+            "compare_cvs when the parent asked to compare two or more CVs. "
+            "Never use compare_cvs to match a CV against jobs."
+        )
+    )
     cv_ids: list[str] = Field(default_factory=list, max_length=MAX_CV_DOCUMENTS)
     review_mode: ReviewMode = "general"
     review_focus: str | None = Field(default=None, max_length=200)
     target_role: str | None = Field(default=None, max_length=160)
 
 
-class JobPlan(BaseModel):
-    """End-to-end job-domain plan selected inside the job subagent."""
+class SingleCvIntent(CvIntent):
+    action: SingleCvAction = Field(
+        description=(
+            "extract_cv when the parent asked to prepare CV features. "
+            "review_cv when the parent asked to review a CV. "
+            "compare_cvs requires two CVs."
+        )
+    )
 
-    plan: list[PlanStep] = Field(min_length=1, max_length=3)
-    response: JobResponse = "none"
+
+class CvPlan(BaseModel):
+    """Assembled CV intent plus the app-built node list."""
+
+    intent: CvIntent
+    plan: list[CvPlanStep] = Field(min_length=1, max_length=3)
+
+
+class JobIntent(BaseModel):
+    task: JobPlannerTask = Field(
+        description=(
+            "search when the parent goal is a job search or a list of openings "
+            "and the user is not asking which jobs fit them. "
+            "match when the parent goal is matching, scoring, or recommending "
+            "jobs against a CV, including suitability, fit, or jobs for them. "
+            "extract when pasted job content should be read."
+        )
+    )
     refresh: bool = False
     cv_ids: list[str] = Field(default_factory=list, max_length=MAX_CV_DOCUMENTS)
     job_ids: list[str] = Field(default_factory=list, max_length=20)
@@ -100,20 +142,11 @@ class JobPlan(BaseModel):
     show_score: bool = False
 
 
-class SearchJobPlan(JobPlan):
-    plan: list[SearchJobPlanStep] = Field(min_length=1, max_length=1)
+class JobPlan(BaseModel):
+    """Assembled job intent plus the app-built node list."""
 
-
-class SearchAndMatchJobPlan(JobPlan):
-    plan: list[SearchAndMatchJobPlanStep] = Field(min_length=1, max_length=2)
-
-
-class PastedJobPlan(JobPlan):
-    plan: list[PastedJobPlanStep] = Field(min_length=1, max_length=1)
-
-
-class PastedAndMatchJobPlan(JobPlan):
-    plan: list[PastedAndMatchJobPlanStep] = Field(min_length=1, max_length=2)
+    intent: JobIntent
+    plan: list[JobPlanStep] = Field(min_length=1, max_length=2)
 
 
 class RouteDecision(BaseModel):
@@ -323,9 +356,7 @@ class JobRequestDecision(BaseModel):
 class RequestDecision(BaseModel):
     """Combined request intent and catalog-target resolution output."""
 
-    goal: GoalName = Field(
-        description="The current user goal. Use job for every job-related request."
-    )
+    goal: GoalName = Field(description="The current user goal.")
     reason: str = Field(min_length=1, max_length=300)
     decision_confidence: float = Field(default=1.0, ge=0.0, le=1.0)
     job: JobRequestDecision = Field(default_factory=JobRequestDecision)
