@@ -6,16 +6,17 @@ from typing import Any
 
 from langchain_core.runnables import RunnableConfig
 from langgraph.graph import END, START, StateGraph
-from langgraph.types import Send
+from langgraph.types import Overwrite, Send
 
 from app.config.const.chatbot import (
-    BRANCH_END,
     MAX_AGENT_ACTIONS,
     NODE_CV_SUBAGENT,
     NODE_JOB_SUBAGENT,
     NODE_PARENT_PLANNER,
     NODE_RESPOND,
+    PARENT_PLANNER_NODES,
 )
+from app.config.const.chatbot_errors import ERROR_JOB_CV_FEATURES_REQUIRED
 from app.graph.chatbot.container import ChatbotContainer
 from app.graph.chatbot.cv_subagent import CvSubagentGraphBuilder
 from app.graph.chatbot.job_subagent import JobSubagentGraphBuilder
@@ -34,8 +35,16 @@ from app.models.chatbot.state import (
 class ChatbotGraphBuilder:
     """Execute parent and child plan arrays from timeline progress."""
 
-    PARENT_NODES: frozenset[str] = frozenset(
-        {NODE_CV_SUBAGENT, NODE_JOB_SUBAGENT, NODE_RESPOND}
+    PARENT_NODES: frozenset[str] = PARENT_PLANNER_NODES
+    PARENT_VALIDATION_CODES: frozenset[str] = frozenset(
+        {
+            "PARENT_PLAN_NODE_CHECK",
+            "PARENT_PLAN_DUPLICATE_CHECK",
+            "PARENT_PLAN_RESPONSE_CHECK",
+            "PARENT_PLAN_LIMIT_CHECK",
+            "PARENT_INTENT_TARGET_CHECK",
+            "PARENT_ERROR_ROUTE_CHECK",
+        }
     )
 
     def __init__(self, *, container: ChatbotContainer) -> None:
@@ -48,7 +57,11 @@ class ChatbotGraphBuilder:
         validation = dict(
             state.get("validation") or self._container.events.empty_validation()
         )
+        incoming_errors: list[dict[str, Any]] = [
+            dict(entry) for entry in validation.get("errors") or []
+        ]
         nodes: list[str] = [str(step.get("node") or "") for step in plan]
+        first_node: str | None = nodes[0] if nodes else None
         passed = []
         errors = []
         if plan and all(node in self.PARENT_NODES for node in nodes):
@@ -98,7 +111,12 @@ class ChatbotGraphBuilder:
                     expected_condition={"last_node": NODE_RESPOND},
                 )
             )
-        if len(nodes) <= MAX_AGENT_ACTIONS:
+        action_count: int = sum(
+            isinstance(event, dict)
+            and event.get("node") in {NODE_CV_SUBAGENT, NODE_JOB_SUBAGENT}
+            for event in state.get("timeline") or []
+        )
+        if action_count < MAX_AGENT_ACTIONS or first_node == NODE_RESPOND:
             passed.append(
                 self._container.events.validation_entry(
                     "PARENT_PLAN_LIMIT_CHECK", "Parent plan is within the action limit."
@@ -109,7 +127,7 @@ class ChatbotGraphBuilder:
                 self._container.events.validation_error(
                     "PARENT_PLAN_LIMIT_CHECK",
                     "Parent plan exceeds the action limit.",
-                    input_condition={"action_count": len(nodes)},
+                    input_condition={"action_count": action_count},
                     expected_condition={"maximum_action_count": MAX_AGENT_ACTIONS},
                 )
             )
@@ -146,6 +164,46 @@ class ChatbotGraphBuilder:
                     },
                 )
             )
+        dependency_errors: list[dict[str, Any]] = [
+            entry
+            for entry in incoming_errors
+            if entry.get("type") == "DEPENDENCY_NODE_ERROR"
+        ]
+        blocking_errors: list[dict[str, Any]] = [
+            entry
+            for entry in incoming_errors
+            if entry.get("type") != "DEPENDENCY_NODE_ERROR"
+        ]
+        expected_node: str | None = None
+        if action_count >= MAX_AGENT_ACTIONS or blocking_errors:
+            expected_node = NODE_RESPOND
+        elif dependency_errors:
+            has_cv_content: bool = any(
+                isinstance(item, dict) and str(item.get("content") or "").strip()
+                for item in args.get("cv") or []
+            )
+            expected: Any = dependency_errors[0].get("details", {}).get("expected")
+            expected_node = (
+                str(expected.get("node") or NODE_CV_SUBAGENT)
+                if has_cv_content and isinstance(expected, dict)
+                else NODE_RESPOND
+            )
+        if expected_node is not None and first_node == expected_node:
+            passed.append(
+                self._container.events.validation_entry(
+                    "PARENT_ERROR_ROUTE_CHECK",
+                    "Parent plan follows the current error state.",
+                )
+            )
+        elif expected_node is not None:
+            errors.append(
+                self._container.events.validation_error(
+                    "PARENT_ERROR_ROUTE_CHECK",
+                    "Parent plan does not follow the current error state.",
+                    input_condition={"first_node": first_node},
+                    expected_condition={"first_node": expected_node},
+                )
+            )
         validation = self._container.events.update_validation(
             validation,
             passed=passed,
@@ -153,49 +211,70 @@ class ChatbotGraphBuilder:
         )
         return {**state, "validation": validation}
 
+    @staticmethod
+    def _cv_features_ready(state: ConversationState) -> bool:
+        return any(
+            isinstance(item, dict) and bool(item.get("features"))
+            for item in (state.get("args") or {}).get("cv") or []
+        )
+
     async def _parent_planner(
         self,
         state: ParentPlannerInputState,
     ) -> dict[str, Any]:
-        prepared: dict[str, Any] = self._container.events.prepare_parent_turn(
-            state  # type: ignore[arg-type]
+        timeline: list[dict[str, Any]] = [
+            dict(event)
+            for event in state.get("timeline") or []
+            if isinstance(event, dict)
+        ]
+        continuation: bool = bool(
+            timeline
+            and timeline[-1].get("node") in {NODE_CV_SUBAGENT, NODE_JOB_SUBAGENT}
+        )
+        prepared: dict[str, Any] = (
+            {}
+            if continuation
+            else self._container.events.prepare_parent_turn(
+                state  # type: ignore[arg-type]
+            )
         )
         planning_state: ConversationState = {**state, **prepared}
-        if (planning_state.get("validation") or {}).get("errors"):
-            self._container.events.raise_validation(
-                {
-                    **prepared,
-                    "timeline": self._container.events.append_event(
-                        [],
-                        node=NODE_PARENT_PLANNER,
-                        status="failed",
-                        summary="Parent input failed validation.",
-                    ),
-                }
+        if self._cv_features_ready(planning_state):
+            planning_state["validation"] = (
+                self._container.events.remove_validation_error(
+                    planning_state.get("validation"),
+                    ERROR_JOB_CV_FEATURES_REQUIRED,
+                )
             )
-
         update: dict[str, Any] = await self._container.hierarchical.parent_plan_node(
             planning_state
         )
         planned: ConversationState = self._validate_parent_plan(
             {**planning_state, **update}
         )
-        failed: bool = bool((planned.get("validation") or {}).get("errors"))
+        error_codes: set[str] = {
+            str(entry.get("code") or "")
+            for entry in (planned.get("validation") or {}).get("errors") or []
+        }
+        failed: bool = bool(error_codes & self.PARENT_VALIDATION_CODES)
         query: str = str((planned.get("intent") or {}).get("query") or "")
+        result_timeline = self._container.events.append_event(
+            list(planning_state.get("timeline") or []),
+            node=NODE_PARENT_PLANNER,
+            status="failed" if failed else "success",
+            summary=(
+                "Parent planning failed validation."
+                if failed
+                else query or "Parent execution plan created."
+            ),
+        )
         result: dict[str, Any] = {
             **prepared,
             **update,
             "validation": dict(planned.get("validation") or {}),
-            "timeline": self._container.events.append_event(
-                [],
-                node=NODE_PARENT_PLANNER,
-                status="failed" if failed else "success",
-                summary=(
-                    "Parent planning failed validation."
-                    if failed
-                    else query or "Parent execution plan created."
-                ),
-            ),
+            "timeline": result_timeline
+            if continuation
+            else Overwrite(value=result_timeline),
         }
         if failed:
             self._container.events.raise_validation(result)
@@ -224,14 +303,6 @@ class ChatbotGraphBuilder:
     def _respond_send(self, state: ConversationState) -> Send:
         return Send(NODE_RESPOND, self._container.events.final_projection(state))
 
-    @staticmethod
-    def _completed_nodes(state: ConversationState) -> set[str]:
-        return {
-            str(event.get("node") or "")
-            for event in (state.get("timeline") or [])
-            if isinstance(event, dict) and event.get("status") == "success"
-        }
-
     def build(self, *, checkpointer: Any | None = None) -> Any:
         cv_graph: Any = CvSubagentGraphBuilder(container=self._container).build()
         job_graph: Any = JobSubagentGraphBuilder(container=self._container).build()
@@ -255,6 +326,11 @@ class ChatbotGraphBuilder:
                 ),
             )
             output["args"] = {"cv": (output.get("args") or {}).get("cv") or []}
+            if self._cv_features_ready(output):
+                output["validation"] = self._container.events.remove_validation_error(
+                    output.get("validation"),
+                    ERROR_JOB_CV_FEATURES_REQUIRED,
+                )
             return output
 
         async def run_job_subagent(
@@ -282,22 +358,10 @@ class ChatbotGraphBuilder:
             return output
 
         def next_parent_step(state: ConversationState) -> str | Send:
-            timeline: list[dict[str, Any]] = [
-                event
-                for event in (state.get("timeline") or [])
-                if isinstance(event, dict)
-            ]
-            if (state.get("validation") or {}).get("errors"):
-                return self._respond_send(state)
-            if timeline and timeline[-1].get("status") == "failed":
-                return self._respond_send(state)
-            if timeline and timeline[-1].get("status") == "pending":
-                return NODE_PARENT_PLANNER
-            completed: set[str] = self._completed_nodes(state)
-            for step in state.get("plan") or []:
+            plan: list[PlanStepState] = list(state.get("plan") or [])
+            if plan:
+                step: PlanStepState = plan[0]
                 node: str = str(step.get("node") or "")
-                if node in completed:
-                    continue
                 if node == NODE_CV_SUBAGENT:
                     return Send(
                         NODE_CV_SUBAGENT, self._container.events.cv_input(state, step)
@@ -307,8 +371,6 @@ class ChatbotGraphBuilder:
                         NODE_JOB_SUBAGENT,
                         self._container.events.job_input(state, step),
                     )
-                if node == NODE_RESPOND:
-                    return self._respond_send(state)
             return self._respond_send(state)
 
         builder: StateGraph = StateGraph(ConversationState, input_schema=StudioInput)
@@ -333,17 +395,16 @@ class ChatbotGraphBuilder:
         )
         builder.add_node(NODE_RESPOND, self._respond, input_schema=FinalResponseState)
         destinations: dict[str, str] = {
-            NODE_PARENT_PLANNER: NODE_PARENT_PLANNER,
             NODE_CV_SUBAGENT: NODE_CV_SUBAGENT,
             NODE_JOB_SUBAGENT: NODE_JOB_SUBAGENT,
-            BRANCH_END: END,
+            NODE_RESPOND: NODE_RESPOND,
         }
         builder.add_edge(START, NODE_PARENT_PLANNER)
         builder.add_conditional_edges(
             NODE_PARENT_PLANNER, next_parent_step, destinations
         )
-        builder.add_conditional_edges(NODE_CV_SUBAGENT, next_parent_step, destinations)
-        builder.add_conditional_edges(NODE_JOB_SUBAGENT, next_parent_step, destinations)
+        builder.add_edge(NODE_CV_SUBAGENT, NODE_PARENT_PLANNER)
+        builder.add_edge(NODE_JOB_SUBAGENT, NODE_PARENT_PLANNER)
         builder.add_edge(NODE_RESPOND, END)
         return builder.compile(checkpointer=checkpointer)
 

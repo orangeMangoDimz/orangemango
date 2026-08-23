@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from app.config.const.chatbot import MAX_ROUTER_CHARS
+from app.config.const.chatbot import MAX_ROUTER_CHARS, NODE_RESPOND
 from app.config.const.chatbot_prompts import (
     CV_PLANNER_DATA_HEADER,
     CV_PLANNER_PROMPT,
@@ -22,9 +22,7 @@ from app.models.chatbot.schemas import (
     ParentPlan,
     ParentPlanStep,
     PastedAndMatchJobPlan,
-    PastedJobPlan,
     SearchAndMatchJobPlan,
-    SearchJobPlan,
 )
 from app.models.chatbot.state import (
     ConversationState,
@@ -61,7 +59,7 @@ class HierarchicalPlanningService:
                 intent=ParentIntent(query="No user query", goal="Respond safely"),
                 plan=[
                     ParentPlanStep(
-                        node="respond",
+                        node=NODE_RESPOND,
                         expected="Explain that no user request is available.",
                         reason="No executable user query was supplied.",
                     )
@@ -91,6 +89,7 @@ class HierarchicalPlanningService:
                 for item in (args.get("job") or [])
                 if isinstance(item, dict)
             ],
+            "validation": dict(state.get("validation") or {}),
             "recent_timeline": list(state.get("timeline") or [])[-8:],
             "recent_messages": [
                 {
@@ -177,7 +176,7 @@ class HierarchicalPlanningService:
         args: dict[str, Any],
         dependency: dict[str, Any],
         jobs: list[dict[str, Any]],
-    ) -> tuple[dict[str, Any], bool, bool]:
+    ) -> tuple[dict[str, Any], bool]:
         has_cv = bool(args.get("cv"))
         pasted_job_available = bool(self._events.pasted_job_content(jobs))
         context: dict[str, Any] = {
@@ -197,17 +196,16 @@ class HierarchicalPlanningService:
             "need_to_search": bool(args.get("need_to_search")),
             "need_to_extract": int(args.get("need_to_extract") or 0),
         }
-        return context, has_cv, pasted_job_available
+        return context, pasted_job_available
 
     @staticmethod
     def _job_plan_schema(
         *,
-        has_cv: bool,
         pasted_job_available: bool,
     ) -> type[JobPlan]:
         if pasted_job_available:
-            return PastedAndMatchJobPlan if has_cv else PastedJobPlan
-        return SearchAndMatchJobPlan if has_cv else SearchJobPlan
+            return PastedAndMatchJobPlan
+        return SearchAndMatchJobPlan
 
     @staticmethod
     def _merge_job_plan(
@@ -227,7 +225,7 @@ class HierarchicalPlanningService:
         args, dependency, jobs = self._job_planner_state(state)
 
         # [2] Build constrained planner context
-        context, has_cv, pasted_job_available = self._job_planner_context(
+        context, pasted_job_available = self._job_planner_context(
             args=args,
             dependency=dependency,
             jobs=jobs,
@@ -235,7 +233,6 @@ class HierarchicalPlanningService:
 
         # [3] Select the allowed action schema
         plan_schema = self._job_plan_schema(
-            has_cv=has_cv,
             pasted_job_available=pasted_job_available,
         )
 

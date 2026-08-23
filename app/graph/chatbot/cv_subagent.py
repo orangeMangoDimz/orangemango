@@ -8,8 +8,10 @@ from langgraph.graph import END, START, StateGraph
 
 from app.config.const.chatbot import (
     BRANCH_END,
+    CV_PLANNER_NODES,
     NODE_COMPARE_CVS,
     NODE_CV_PLANNER,
+    NODE_CV_SUBAGENT,
     NODE_EXTRACT_CV,
     NODE_REVIEW_CV,
 )
@@ -25,9 +27,7 @@ from app.models.chatbot.state import (
 class CvSubagentGraphBuilder:
     """Plan and execute the CV nodes selected from a parent dependency."""
 
-    ALLOWED_NODES: frozenset[str] = frozenset(
-        {NODE_EXTRACT_CV, NODE_REVIEW_CV, NODE_COMPARE_CVS}
-    )
+    ALLOWED_NODES: frozenset[str] = CV_PLANNER_NODES
 
     def __init__(self, *, container: ChatbotContainer) -> None:
         self._container = container
@@ -175,7 +175,9 @@ class CvSubagentGraphBuilder:
         timeline = list(state.get("timeline") or [])
         update: dict[str, Any] = await self._container.hierarchical.cv_plan_node(state)
         planned: CvSubagentState = self._validate_plan({**state, **update})
-        failed: bool = bool((planned.get("validation") or {}).get("errors"))
+        failed: bool = self._container.events.has_blocking_errors(
+            planned.get("validation")
+        )
         result: dict[str, Any] = {
             **update,
             "args": dict(planned.get("args") or {}),
@@ -324,9 +326,8 @@ class CvSubagentGraphBuilder:
             )
         }
 
-    @staticmethod
-    def _next_node(state: CvSubagentState) -> str:
-        if (state.get("validation") or {}).get("errors"):
+    def _next_node(self, state: CvSubagentState) -> str:
+        if self._container.events.has_blocking_errors(state.get("validation")):
             return BRANCH_END
         timeline: list[TimelineEventState] = list(state.get("timeline") or [])
         completed: set[str] = {
@@ -363,4 +364,4 @@ class CvSubagentGraphBuilder:
         builder.add_conditional_edges(NODE_EXTRACT_CV, self._next_node, destinations)
         builder.add_conditional_edges(NODE_REVIEW_CV, self._next_node, destinations)
         builder.add_conditional_edges(NODE_COMPARE_CVS, self._next_node, destinations)
-        return builder.compile(name="cv_subagent")
+        return builder.compile(name=NODE_CV_SUBAGENT)

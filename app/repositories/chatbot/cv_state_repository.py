@@ -5,7 +5,11 @@ from __future__ import annotations
 import hashlib
 from typing import Any
 
-from app.config.const.chatbot import CV_FEATURE_INTENTS, PDF_UPLOAD_MARKER
+from app.config.const.chatbot import (
+    CV_FEATURE_INTENTS,
+    PDF_UPLOAD_MARKER,
+    ROUTE_RESPOND,
+)
 from app.models.chatbot.literals import RouteName
 from app.models.chatbot.state import ConversationState
 from app.repositories.chatbot.conversation_state_repository import (
@@ -50,10 +54,10 @@ class CvStateRepository:
 
     def intent_requires_cv_features(self, state: ConversationState) -> bool:
         router: dict[str, Any] = self._state.router_bucket(state)
-        route: RouteName = router.get("route") or "respond"
+        route: RouteName = router.get("route") or ROUTE_RESPOND
         if route in CV_FEATURE_INTENTS:
             return True
-        return route == "respond" and bool(router.get("needs_cv_features"))
+        return route == ROUTE_RESPOND and bool(router.get("needs_cv_features"))
 
     def cv_feature_summary(self, features: dict[str, Any] | None) -> dict[str, Any]:
         features: dict[str, Any] = features or {}

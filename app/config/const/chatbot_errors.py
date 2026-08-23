@@ -43,6 +43,7 @@ ERROR_CV_COMPARISON_REQUIRES_TWO_DOCUMENTS: str = "cv_comparison_requires_two_do
 ERROR_CV_FEATURES_REQUIRED_FOR_MATCHING: str = "cv_features_required_for_matching"
 
 # [Job errors]
+ERROR_JOB_CV_FEATURES_REQUIRED: str = "JOB_CV_FEATURES_REQUIRED"
 ERROR_JOB_TARGET_MISSING: str = "job_target_missing"
 ERROR_JOB_TARGETS_MISSING_FOR_MATCHING: str = "job_targets_missing_for_matching"
 ERROR_EXISTING_JOB_TARGETS_MISSING: str = "existing_job_targets_missing"
