@@ -9,6 +9,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import Send
 
 from app.config.const.chatbot import (
+    BRANCH_END,
     MAX_AGENT_ACTIONS,
     NODE_CV_SUBAGENT,
     NODE_JOB_SUBAGENT,
@@ -58,8 +59,11 @@ class ChatbotGraphBuilder:
             )
         else:
             errors.append(
-                self._container.events.validation_entry(
-                    "PARENT_PLAN_NODE_CHECK", "Parent plan contains an invalid node."
+                self._container.events.validation_error(
+                    "PARENT_PLAN_NODE_CHECK",
+                    "Parent plan contains an invalid node.",
+                    input_condition={"nodes": nodes},
+                    expected_condition={"nodes": sorted(self.PARENT_NODES)},
                 )
             )
         if len(nodes) == len(set(nodes)):
@@ -71,9 +75,11 @@ class ChatbotGraphBuilder:
             )
         else:
             errors.append(
-                self._container.events.validation_entry(
+                self._container.events.validation_error(
                     "PARENT_PLAN_DUPLICATE_CHECK",
                     "Parent plan contains duplicate nodes.",
+                    input_condition={"nodes": nodes},
+                    expected_condition={"unique": True},
                 )
             )
         if nodes and nodes[-1] == NODE_RESPOND:
@@ -85,9 +91,11 @@ class ChatbotGraphBuilder:
             )
         else:
             errors.append(
-                self._container.events.validation_entry(
+                self._container.events.validation_error(
                     "PARENT_PLAN_RESPONSE_CHECK",
                     "Parent plan must end at the response node.",
+                    input_condition={"last_node": nodes[-1] if nodes else None},
+                    expected_condition={"last_node": NODE_RESPOND},
                 )
             )
         if len(nodes) <= MAX_AGENT_ACTIONS:
@@ -98,8 +106,11 @@ class ChatbotGraphBuilder:
             )
         else:
             errors.append(
-                self._container.events.validation_entry(
-                    "PARENT_PLAN_LIMIT_CHECK", "Parent plan exceeds the action limit."
+                self._container.events.validation_error(
+                    "PARENT_PLAN_LIMIT_CHECK",
+                    "Parent plan exceeds the action limit.",
+                    input_condition={"action_count": len(nodes)},
+                    expected_condition={"maximum_action_count": MAX_AGENT_ACTIONS},
                 )
             )
         known_cv_ids: set[str] = {
@@ -122,9 +133,17 @@ class ChatbotGraphBuilder:
             )
         else:
             errors.append(
-                self._container.events.validation_entry(
+                self._container.events.validation_error(
                     "PARENT_INTENT_TARGET_CHECK",
                     "Parent intent contains an unknown CV or job target.",
+                    input_condition={
+                        "cv_ids": sorted(cv_ids),
+                        "job_ids": sorted(job_ids),
+                    },
+                    expected_condition={
+                        "cv_ids": sorted(known_cv_ids),
+                        "job_ids": sorted(known_job_ids),
+                    },
                 )
             )
         validation = self._container.events.update_validation(
@@ -142,42 +161,45 @@ class ChatbotGraphBuilder:
             state  # type: ignore[arg-type]
         )
         planning_state: ConversationState = {**state, **prepared}
-        try:
-            update: dict[
-                str, Any
-            ] = await self._container.hierarchical.parent_plan_node(planning_state)
-            planned: ConversationState = self._validate_parent_plan(
-                {**planning_state, **update}
-            )
-            failed: bool = bool((planned.get("validation") or {}).get("errors"))
-            query: str = str((planned.get("intent") or {}).get("query") or "")
-            return {
-                **prepared,
-                **update,
-                "validation": dict(planned.get("validation") or {}),
-                "timeline": self._container.events.append_event(
-                    [],
-                    node=NODE_PARENT_PLANNER,
-                    status="failed" if failed else "success",
-                    summary=(
-                        "Parent planning failed validation."
-                        if failed
-                        else query or "Parent execution plan created."
+        if (planning_state.get("validation") or {}).get("errors"):
+            self._container.events.raise_validation(
+                {
+                    **prepared,
+                    "timeline": self._container.events.append_event(
+                        [],
+                        node=NODE_PARENT_PLANNER,
+                        status="failed",
+                        summary="Parent input failed validation.",
                     ),
+                }
+            )
+
+        update: dict[str, Any] = await self._container.hierarchical.parent_plan_node(
+            planning_state
+        )
+        planned: ConversationState = self._validate_parent_plan(
+            {**planning_state, **update}
+        )
+        failed: bool = bool((planned.get("validation") or {}).get("errors"))
+        query: str = str((planned.get("intent") or {}).get("query") or "")
+        result: dict[str, Any] = {
+            **prepared,
+            **update,
+            "validation": dict(planned.get("validation") or {}),
+            "timeline": self._container.events.append_event(
+                [],
+                node=NODE_PARENT_PLANNER,
+                status="failed" if failed else "success",
+                summary=(
+                    "Parent planning failed validation."
+                    if failed
+                    else query or "Parent execution plan created."
                 ),
-            }
-        except Exception as exc:
-            return {
-                **prepared,
-                "intent": {},
-                "plan": [],
-                "timeline": self._container.events.append_event(
-                    [],
-                    node=NODE_PARENT_PLANNER,
-                    status="failed",
-                    summary=f"Parent planning failed: {type(exc).__name__}.",
-                ),
-            }
+            ),
+        }
+        if failed:
+            self._container.events.raise_validation(result)
+        return result
 
     async def _respond(
         self,
@@ -188,15 +210,14 @@ class ChatbotGraphBuilder:
             state,
             config=config,
         )
-        failure: str = str(update.pop("failure", "") or "")
         return {
             **update,
             "response_projection": dict(state),
             "timeline": self._container.events.append_event(
                 list(state.get("timeline") or []),
                 node=NODE_RESPOND,
-                status="failed" if update.get("response") is None else "success",
-                summary=failure or "Response generated.",
+                status="success",
+                summary="Response generated.",
             ),
         }
 
@@ -215,8 +236,11 @@ class ChatbotGraphBuilder:
         cv_graph: Any = CvSubagentGraphBuilder(container=self._container).build()
         job_graph: Any = JobSubagentGraphBuilder(container=self._container).build()
 
-        async def run_cv_subagent(state: CvSubagentState) -> dict[str, Any]:
-            child_output = await cv_graph.ainvoke(state)
+        async def run_cv_subagent(
+            state: CvSubagentState,
+            config: RunnableConfig,
+        ) -> dict[str, Any]:
+            child_output = await cv_graph.ainvoke(state, config=config)
             output: dict[str, Any] = self._container.events.strip_subagent_state(
                 child_output
             )
@@ -233,8 +257,11 @@ class ChatbotGraphBuilder:
             output["args"] = {"cv": (output.get("args") or {}).get("cv") or []}
             return output
 
-        async def run_job_subagent(state: JobSubagentState) -> dict[str, Any]:
-            child_output = await job_graph.ainvoke(state)
+        async def run_job_subagent(
+            state: JobSubagentState,
+            config: RunnableConfig,
+        ) -> dict[str, Any]:
+            child_output = await job_graph.ainvoke(state, config=config)
             output: dict[str, Any] = self._container.events.strip_subagent_state(
                 child_output
             )
@@ -260,6 +287,8 @@ class ChatbotGraphBuilder:
                 for event in (state.get("timeline") or [])
                 if isinstance(event, dict)
             ]
+            if (state.get("validation") or {}).get("errors"):
+                return self._respond_send(state)
             if timeline and timeline[-1].get("status") == "failed":
                 return self._respond_send(state)
             if timeline and timeline[-1].get("status") == "pending":
@@ -283,6 +312,10 @@ class ChatbotGraphBuilder:
             return self._respond_send(state)
 
         builder: StateGraph = StateGraph(ConversationState, input_schema=StudioInput)
+        builder.set_node_defaults(
+            retry_policy=self._container.events.retry_policy(),
+            error_handler=self._container.events.handle_parent_node_error,
+        )
         builder.add_node(
             NODE_PARENT_PLANNER,
             self._parent_planner,
@@ -303,6 +336,7 @@ class ChatbotGraphBuilder:
             NODE_PARENT_PLANNER: NODE_PARENT_PLANNER,
             NODE_CV_SUBAGENT: NODE_CV_SUBAGENT,
             NODE_JOB_SUBAGENT: NODE_JOB_SUBAGENT,
+            BRANCH_END: END,
         }
         builder.add_edge(START, NODE_PARENT_PLANNER)
         builder.add_conditional_edges(

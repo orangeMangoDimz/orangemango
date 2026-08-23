@@ -6,7 +6,7 @@ The three reducers stay module-level functions: they are referenced inside
 
 from __future__ import annotations
 
-from typing import Annotated, Any, TypedDict
+from typing import Annotated, Any, Literal, TypedDict
 
 from langchain_core.messages import AnyMessage
 from langgraph.graph.message import add_messages
@@ -67,9 +67,19 @@ class ValidationEntryState(TypedDict):
     message: str
 
 
+class ValidationDetailsState(TypedDict):
+    input: Any
+    expected: Any
+
+
+class ValidationErrorEntryState(ValidationEntryState):
+    type: Literal["VALIDATION_ERROR"]
+    details: ValidationDetailsState
+
+
 class ValidationState(TypedDict):
     passed: list[ValidationEntryState]
-    errors: list[ValidationEntryState]
+    errors: list[ValidationErrorEntryState]
 
 
 class ParentArgsState(TypedDict):
@@ -117,7 +127,6 @@ class JobSubagentArgsState(TypedDict, total=False):
     source: str
     response: str
     refresh: bool
-    pasted_content: str | None
     show_score: bool
     search: dict[str, Any]
     scrape_total: int
@@ -167,3 +176,4 @@ class ConversationState(TypedDict, total=False):
 
 class StudioInput(TypedDict, total=False):
     messages: Annotated[list[AnyMessage], add_chat_messages]
+    args: ParentArgsState

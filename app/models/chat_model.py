@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import os
-from typing import Any
+from collections.abc import AsyncIterator
+from typing import Any, NoReturn, TypeVar
 
 from dotenv import load_dotenv
+from langchain_core.runnables import RunnableConfig
 from langchain_openai import ChatOpenAI
+from openai import APIConnectionError, APITimeoutError
 from pydantic import BaseModel
 
 from app.config.const.chat import DEFAULT_MODEL, MAX_OUTPUT_TOKENS
@@ -12,6 +15,22 @@ from app.config.const.chat import DEFAULT_MODEL, MAX_OUTPUT_TOKENS
 
 class ChatConfigurationError(RuntimeError):
     """Raised when the configured chat model cannot be constructed."""
+
+
+class LLMInvocationError(RuntimeError):
+    """Raised when a model call fails without a retryable transport error."""
+
+
+class LLMConnectionError(ConnectionError):
+    """Retryable model connection failure."""
+
+
+class LLMTimeoutError(TimeoutError):
+    """Retryable model timeout failure."""
+
+
+INTERNAL_SERVER_ERROR: str = "Internal server error."
+ModelOutput = TypeVar("ModelOutput", bound=BaseModel)
 
 
 def _max_tokens_from_env() -> int:
@@ -65,12 +84,49 @@ class ChatModel:
             max_tokens=_max_tokens_from_env(),
         )
 
+    @staticmethod
+    def _raise_invocation_error(exc: Exception) -> NoReturn:
+        if isinstance(exc, (APITimeoutError, TimeoutError)):
+            raise LLMTimeoutError(INTERNAL_SERVER_ERROR) from exc
+        if isinstance(exc, (APIConnectionError, ConnectionError)):
+            raise LLMConnectionError(INTERNAL_SERVER_ERROR) from exc
+        raise LLMInvocationError(INTERNAL_SERVER_ERROR) from exc
+
+    async def invoke_structured(
+        self,
+        schema: type[ModelOutput],
+        model_input: Any,
+        *,
+        config: RunnableConfig | None = None,
+    ) -> ModelOutput:
+        """Invoke a structured model while normalizing provider exceptions."""
+        try:
+            return await self._client.with_structured_output(schema).ainvoke(
+                model_input,
+                config=config,
+            )
+        except Exception as exc:
+            self._raise_invocation_error(exc)
+
+    async def stream_response(
+        self,
+        model_input: Any,
+        *,
+        config: RunnableConfig | None = None,
+    ) -> AsyncIterator[Any]:
+        """Stream model output while normalizing provider exceptions."""
+        try:
+            async for chunk in self._client.astream(model_input, config=config):
+                yield chunk
+        except Exception as exc:
+            self._raise_invocation_error(exc)
+
     def structured(self, schema: type[BaseModel]) -> Any:
-        """Return a runnable that emits instances of the provided schema."""
+        """Return the raw structured runnable for legacy graph compatibility."""
         return self._client.with_structured_output(schema)
 
     def response(self) -> ChatOpenAI:
-        """Return the configured response runnable for LangGraph streaming."""
+        """Return the raw response runnable for legacy graph compatibility."""
         return self._client
 
     @property

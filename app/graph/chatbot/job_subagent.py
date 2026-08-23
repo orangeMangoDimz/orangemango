@@ -49,8 +49,11 @@ class JobSubagentGraphBuilder:
             )
         else:
             errors.append(
-                self._container.events.validation_entry(
-                    "JOB_PLAN_NODE_CHECK", "Job plan contains an invalid node."
+                self._container.events.validation_error(
+                    "JOB_PLAN_NODE_CHECK",
+                    "Job plan contains an invalid node.",
+                    input_condition={"nodes": nodes},
+                    expected_condition={"nodes": sorted(self.ALLOWED_NODES)},
                 )
             )
         if len(nodes) == len(set(nodes)):
@@ -61,8 +64,11 @@ class JobSubagentGraphBuilder:
             )
         else:
             errors.append(
-                self._container.events.validation_entry(
-                    "JOB_PLAN_DUPLICATE_CHECK", "Job plan contains duplicate nodes."
+                self._container.events.validation_error(
+                    "JOB_PLAN_DUPLICATE_CHECK",
+                    "Job plan contains duplicate nodes.",
+                    input_condition={"nodes": nodes},
+                    expected_condition={"unique": True},
                 )
             )
         cv_ids: list[str] = [
@@ -95,8 +101,23 @@ class JobSubagentGraphBuilder:
             )
         else:
             errors.append(
-                self._container.events.validation_entry(
-                    "JOB_TARGET_CHECK", "Job planner targets are invalid."
+                self._container.events.validation_error(
+                    "JOB_TARGET_CHECK",
+                    "Job planner targets are invalid.",
+                    input_condition={"cv_ids": cv_ids, "job_ids": job_ids},
+                    expected_condition={
+                        "cv_ids": sorted(known_cv_ids),
+                        "job_ids": sorted(known_job_ids),
+                    },
+                )
+            )
+        if NODE_MATCH_JOBS in nodes and not (args.get("cv") or []):
+            errors.append(
+                self._container.events.validation_error(
+                    "JOB_CV_REQUIRED_CHECK",
+                    "Job matching requires at least one CV.",
+                    input_condition={"cv_count": 0, "nodes": nodes},
+                    expected_condition={"minimum_cv_count": 1},
                 )
             )
         if NODE_SCRAPE_JOBS in nodes:
@@ -134,12 +155,18 @@ class JobSubagentGraphBuilder:
                 )
             else:
                 errors.append(
-                    self._container.events.validation_entry(
-                        "JOB_SEARCH_INPUT_CHECK", "Job search keywords are missing."
+                    self._container.events.validation_error(
+                        "JOB_SEARCH_INPUT_CHECK",
+                        "Job search keywords are missing.",
+                        input_condition={"keywords": keywords},
+                        expected_condition={"minimum_keyword_count": 1},
                     )
                 )
         if NODE_EXTRACT_PASTED_JOB in nodes:
-            if str(args.get("pasted_content") or "").strip():
+            pasted_job_content = self._container.events.pasted_job_content(
+                [item for item in (args.get("job") or []) if isinstance(item, dict)]
+            )
+            if pasted_job_content:
                 passed.append(
                     self._container.events.validation_entry(
                         "JOB_CONTENT_CHECK", "Pasted job content is valid."
@@ -147,8 +174,14 @@ class JobSubagentGraphBuilder:
                 )
             else:
                 errors.append(
-                    self._container.events.validation_entry(
-                        "JOB_CONTENT_CHECK", "Pasted job content is missing."
+                    self._container.events.validation_error(
+                        "JOB_CONTENT_CHECK",
+                        "Pasted job content is missing.",
+                        input_condition={
+                            "node": NODE_EXTRACT_PASTED_JOB,
+                            "pasted_job_available": False,
+                        },
+                        expected_condition={"pasted_job_available": True},
                     )
                 )
         validation = self._container.events.update_validation(
@@ -160,61 +193,51 @@ class JobSubagentGraphBuilder:
 
     async def _plan(self, state: JobSubagentState) -> dict[str, Any]:
         timeline = list(state.get("timeline") or [])
-        try:
-            update: dict[str, Any] = await self._container.hierarchical.job_plan_node(
-                state
-            )
-            planned: JobSubagentState = self._validate_plan({**state, **update})
-            validation_errors: bool = bool(
-                (planned.get("validation") or {}).get("errors")
-            )
-            needs_cv: bool = any(
-                step.get("node") == NODE_MATCH_JOBS
-                for step in planned.get("plan") or []
-            ) and not any(
-                isinstance(item, dict) and item.get("features")
-                for item in (planned.get("args") or {}).get("cv") or []
-            )
-            return {
-                **update,
-                "args": dict(planned.get("args") or {}),
-                "validation": dict(planned.get("validation") or {}),
-                "timeline": self._container.events.append_event(
-                    timeline,
-                    node=NODE_JOB_PLANNER,
-                    status=(
-                        "failed"
-                        if validation_errors
-                        else "pending"
+        update: dict[str, Any] = await self._container.hierarchical.job_plan_node(state)
+        planned: JobSubagentState = self._validate_plan({**state, **update})
+        validation_errors: bool = bool((planned.get("validation") or {}).get("errors"))
+        needs_cv: bool = any(
+            step.get("node") == NODE_MATCH_JOBS for step in planned.get("plan") or []
+        ) and not any(
+            isinstance(item, dict) and item.get("features")
+            for item in (planned.get("args") or {}).get("cv") or []
+        )
+        result: dict[str, Any] = {
+            **update,
+            "args": dict(planned.get("args") or {}),
+            "validation": dict(planned.get("validation") or {}),
+            "timeline": self._container.events.append_event(
+                timeline,
+                node=NODE_JOB_PLANNER,
+                status=(
+                    "failed"
+                    if validation_errors
+                    else "pending"
+                    if needs_cv
+                    else "success"
+                ),
+                summary=(
+                    "Job planning failed validation."
+                    if validation_errors
+                    else (
+                        "CV preparation is required before job matching."
                         if needs_cv
-                        else "success"
-                    ),
-                    summary=(
-                        "Job planning failed validation."
-                        if validation_errors
-                        else (
-                            "CV preparation is required before job matching."
-                            if needs_cv
-                            else "Job execution plan created."
-                        )
-                    ),
+                        else "Job execution plan created."
+                    )
                 ),
-            }
-        except Exception as exc:
-            return {
-                "plan": [],
-                "timeline": self._container.events.append_event(
-                    timeline,
-                    node=NODE_JOB_PLANNER,
-                    status="failed",
-                    summary=f"Job planning failed: {type(exc).__name__}.",
-                ),
-            }
+            ),
+        }
+        if validation_errors:
+            self._container.events.raise_validation(result)
+        return result
 
     def _conversation_state(self, state: JobActionState) -> dict[str, Any]:
         args: dict[str, Any] = dict(state.get("args") or {})
         cv_ids: list[str] = list(args.get("cv_ids") or [])
         job_ids: list[str] = list(args.get("job_ids") or [])
+        pasted_job_content = self._container.events.pasted_job_content(
+            [item for item in (args.get("job") or []) if isinstance(item, dict)]
+        )
         return {
             "cv": {
                 "documents": [
@@ -241,7 +264,7 @@ class JobSubagentGraphBuilder:
                         "task": args.get("source") or "none",
                         "response": args.get("response") or "none",
                         "source": args.get("source") or "none",
-                        "input": args.get("pasted_content"),
+                        "input": pasted_job_content or None,
                         "refresh": bool(args.get("refresh")),
                         "scrape": dict(args.get("search") or {}),
                     },
@@ -326,17 +349,20 @@ class JobSubagentGraphBuilder:
             for item in (args.get("job") or [])
             if isinstance(item, dict) and item.get("id")
         ]
+        if failures:
+            self._container.events.raise_execution_failure(
+                state,
+                node=NODE_SCRAPE_JOBS,
+                failure_count=len(failures),
+                args=args,
+            )
         return {
             "args": args,
             "timeline": self._container.events.append_event(
                 list(state.get("timeline") or []),
                 node=NODE_SCRAPE_JOBS,
-                status="failed" if failures and not job_ids else "success",
-                summary=(
-                    failures[-1]
-                    if failures and not job_ids
-                    else f"{len(job_ids)} job(s) are currently available."
-                ),
+                status="success",
+                summary=f"{len(job_ids)} job(s) are currently available.",
                 args={
                     "search": dict(args.get("search") or {}),
                     "job_ids": job_ids,
@@ -350,15 +376,21 @@ class JobSubagentGraphBuilder:
             self._conversation_state(state)  # type: ignore[arg-type]
         )
         failures: list[str] = list(update.get("errors") or [])
+        args: dict[str, Any] = self._updated_args(state, update)
+        if failures:
+            self._container.events.raise_execution_failure(
+                state,
+                node=NODE_EXTRACT_PASTED_JOB,
+                failure_count=len(failures),
+                args=args,
+            )
         return {
-            "args": self._updated_args(state, update),
+            "args": args,
             "timeline": self._container.events.append_event(
                 list(state.get("timeline") or []),
                 node=NODE_EXTRACT_PASTED_JOB,
-                status="failed" if failures else "success",
-                summary=failures[-1]
-                if failures
-                else "Pasted job extraction completed.",
+                status="success",
+                summary="Pasted job extraction completed.",
             ),
         }
 
@@ -380,20 +412,23 @@ class JobSubagentGraphBuilder:
         fit_count: int = sum(value == "yes" for value in verdicts)
         not_fit_count: int = sum(value == "no" for value in verdicts)
         uncertain_count: int = len(verdicts) - fit_count - not_fit_count
+        if failures:
+            self._container.events.raise_execution_failure(
+                state,
+                node=NODE_MATCH_JOBS,
+                failure_count=len(failures),
+                args=args,
+            )
         return {
             "args": args,
             "timeline": self._container.events.append_event(
                 list(state.get("timeline") or []),
                 node=NODE_MATCH_JOBS,
-                status="failed" if failures and not matches else "success",
+                status="success",
                 summary=(
-                    failures[-1]
-                    if failures and not matches
-                    else (
-                        f"{len(matches)} job match(es) evaluated: "
-                        f"{fit_count} fit, {not_fit_count} not fit, "
-                        f"{uncertain_count} uncertain."
-                    )
+                    f"{len(matches)} job match(es) evaluated: "
+                    f"{fit_count} fit, {not_fit_count} not fit, "
+                    f"{uncertain_count} uncertain."
                 ),
                 args={
                     "cv_ids": list(args.get("cv_ids") or []),
@@ -423,6 +458,10 @@ class JobSubagentGraphBuilder:
 
     def build(self) -> Any:
         builder: StateGraph = StateGraph(JobSubagentState)
+        builder.set_node_defaults(
+            retry_policy=self._container.events.retry_policy(),
+            error_handler=self._container.events.handle_node_error,
+        )
         builder.add_node(NODE_JOB_PLANNER, self._plan)
         builder.add_node(NODE_SCRAPE_JOBS, self._search, input_schema=JobActionState)
         builder.add_node(

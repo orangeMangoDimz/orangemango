@@ -327,25 +327,18 @@ async def evaluate_node(
         "cv_text": state.get("cv_text") or "",
         "validation_feedback": feedback,
     }
-    try:
-        review = await model.structured(CvReviewDraft).ainvoke(
-            [
-                {"role": "system", "content": REVIEW_PROMPT},
-                {
-                    "role": "user",
-                    "content": "REVIEW DATA ONLY:\n"
-                    + json.dumps(payload, ensure_ascii=False),
-                },
-            ]
-        )
-        return {"review_draft": review.model_dump()}
-    except Exception as exc:
-        return {
-            "review_draft": None,
-            "validation_errors": [
-                f"CV review generation failed: {type(exc).__name__}: {exc}"
-            ],
-        }
+    review = await model.invoke_structured(
+        CvReviewDraft,
+        [
+            {"role": "system", "content": REVIEW_PROMPT},
+            {
+                "role": "user",
+                "content": "REVIEW DATA ONLY:\n"
+                + json.dumps(payload, ensure_ascii=False),
+            },
+        ],
+    )
+    return {"review_draft": review.model_dump()}
 
 
 def validate_node(state: CvReviewState) -> dict[str, Any]:

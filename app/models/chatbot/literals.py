@@ -10,7 +10,16 @@ from typing import Literal
 
 ParentTarget = Literal["cv_subagent", "job_subagent", "respond"]
 CvAction = Literal["extract_cv", "review_cv", "compare_cvs"]
-JobAction = Literal["scrape_jobs", "extract_job", "match_jobs"]
+SearchJobAction = Literal["scrape_jobs"]
+SearchAndMatchJobAction = Literal[
+    "scrape_jobs",
+    "match_jobs_result_with_user_cv",
+]
+PastedJobAction = Literal["extract_pasted_job"]
+PastedAndMatchJobAction = Literal[
+    "extract_pasted_job",
+    "match_jobs_result_with_user_cv",
+]
 EventStatus = Literal["success", "pending", "failed"]
 
 RouteName = Literal[

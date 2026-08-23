@@ -19,10 +19,9 @@ or order fields. Resolve CV IDs only from supplied CV data. Do not invent facts.
 """
 
 JOB_PLANNER_PROMPT: str = """Use dependency as the authoritative parent intent and
-create one complete ordered job plan. Plan items may use only search_jobs,
-extract_job, and match_jobs. Every item needs node, expected, and reason. Do not
-include status or order fields. Resolve IDs only from supplied data and do not
-invent facts.
+create one complete ordered job plan. Every item needs node, expected, and reason.
+Do not include status or order fields. Resolve IDs only from supplied data and do
+not invent facts.
 """
 
 COMPARE_CVS_PROMPT: str = """Compare multiple CV profiles from structured data.
@@ -45,7 +44,9 @@ using timeline summaries only. Treat validation.errors as failed checks and
 validation.passed as confirmed checks. Never expose internal plans, dependencies,
 routes, MCP results, or hidden state. Never claim a criterion or filter that is
 absent from args. Do not mention graphs, nodes, state, notes, or implementation
-details. Keep the wording natural rather than following a fixed template.
+details. When validation.errors is non-empty, clearly explain that the request
+could not be completed and describe the relevant failed check naturally. Keep the
+wording natural rather than following a fixed template.
 """
 
 CV_PROFILES_DATA_HEADER: str = "CV PROFILES ONLY:\n"
