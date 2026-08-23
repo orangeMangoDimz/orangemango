@@ -11,17 +11,13 @@ from langgraph.graph import END
 from langgraph.types import Command, RetryPolicy
 
 from app.config.const.chatbot import (
+    GOAL_FIND_JOB,
     MAX_CV_DOCUMENTS,
     NODE_COMPARE_CVS,
-    NODE_EXTRACT_CV,
-    NODE_EXTRACT_PASTED_JOB,
-    NODE_MATCH_JOBS,
     NODE_MATCH_JOBS_RESULT,
     NODE_PARENT_PLANNER,
     NODE_RESPOND,
-    NODE_REVIEW_CV,
     NODE_SCRAPE_JOBS,
-    ROUTE_EXTRACT_JOB,
 )
 from app.models.chatbot.state import (
     ConversationState,
@@ -496,9 +492,11 @@ class EventStateService:
             dict(item) for item in (args.get("job") or []) if isinstance(item, dict)
         ]
         pasted_job_content = self.pasted_job_content(jobs)
+        intent: dict[str, Any] = dict(state.get("intent") or {})
+        need_to_search: bool = str(intent.get("goal") or "") == GOAL_FIND_JOB
         return {
             "timeline": list(state.get("timeline") or []),
-            "dependency": self.dependency(dict(state.get("intent") or {}), step),
+            "dependency": self.dependency(intent, step),
             "args": {
                 "cv": cvs,
                 "job": jobs,
@@ -506,10 +504,10 @@ class EventStateService:
                     "pasted"
                     if pasted_job_content
                     else "search"
-                    if not jobs
+                    if need_to_search
                     else "existing"
                 ),
-                "need_to_search": not bool(jobs),
+                "need_to_search": need_to_search,
                 "need_to_extract": sum(
                     1
                     for item in jobs
@@ -565,6 +563,19 @@ class EventStateService:
             if item.get(key) not in (None, "", [], {})
         }
 
+    @staticmethod
+    def _visible_items(
+        items: list[Any],
+        wanted_ids: set[str],
+        public: Any,
+    ) -> list[dict[str, Any]]:
+        return [
+            public(item)
+            for item in items
+            if isinstance(item, dict)
+            and (not wanted_ids or str(item.get("id") or "") in wanted_ids)
+        ]
+
     def final_projection(self, state: ConversationState) -> FinalResponseState:
         args: dict[str, Any] = dict(state.get("args") or {})
         intent: dict[str, Any] = dict(state.get("intent") or {})
@@ -579,36 +590,18 @@ class EventStateService:
             }
             for event in raw_timeline
         ]
-        nodes: set[str] = {str(event.get("node") or "") for event in timeline}
-        match_nodes: set[str] = {NODE_MATCH_JOBS_RESULT, NODE_MATCH_JOBS}
         wanted_cv: set[str] = {str(value) for value in intent.get("cv_ids") or []}
         wanted_job: set[str] = {str(value) for value in intent.get("job_ids") or []}
-        visible_cv: list[dict[str, Any]] = []
-        if not match_nodes.intersection(nodes) and nodes & {
-            NODE_EXTRACT_CV,
-            NODE_REVIEW_CV,
-            NODE_COMPARE_CVS,
-        }:
-            visible_cv = [
-                self._public_cv(item)
-                for item in (args.get("cv") or [])
-                if isinstance(item, dict)
-                and (not wanted_cv or str(item.get("id") or "") in wanted_cv)
-            ]
-        visible_job: list[dict[str, Any]] = []
-        if match_nodes.intersection(nodes):
-            visible_job = [
-                self._public_job(item)
-                for item in (args.get("job") or [])
-                if isinstance(item, dict) and str(item.get("id") or "") in wanted_job
-            ]
-        elif nodes & {NODE_SCRAPE_JOBS, ROUTE_EXTRACT_JOB, NODE_EXTRACT_PASTED_JOB}:
-            visible_job = [
-                self._public_job(item)
-                for item in (args.get("job") or [])
-                if isinstance(item, dict)
-                and (not wanted_job or str(item.get("id") or "") in wanted_job)
-            ]
+        visible_cv: list[dict[str, Any]] = self._visible_items(
+            list(args.get("cv") or []),
+            wanted_cv,
+            self._public_cv,
+        )
+        visible_job: list[dict[str, Any]] = self._visible_items(
+            list(args.get("job") or []),
+            wanted_job,
+            self._public_job,
+        )
         visible_cv_ids: set[str] = {
             str(item.get("id") or "") for item in visible_cv if item.get("id")
         }
