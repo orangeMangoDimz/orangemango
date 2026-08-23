@@ -118,6 +118,8 @@ class ParentArgsState(TypedDict):
 class ParentPlannerInputState(TypedDict, total=False):
     messages: Annotated[list[AnyMessage], add_chat_messages]
     timeline: list[TimelineEventState]
+    intent: ParentIntentState
+    plan: list[PlanStepState]
     args: ParentArgsState
     validation: ValidationState
 
@@ -125,6 +127,7 @@ class ParentPlannerInputState(TypedDict, total=False):
 class CvSubagentArgsState(TypedDict, total=False):
     cv: list[dict[str, Any]]
     need_to_extract: int
+    action: str
     cv_ids: list[str]
     review_mode: str
     review_focus: str | None
@@ -153,6 +156,7 @@ class JobSubagentArgsState(TypedDict, total=False):
     cv_ids: list[str]
     job_ids: list[str]
     source: str
+    task: str
     response: str
     refresh: bool
     show_score: bool

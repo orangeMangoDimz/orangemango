@@ -5,7 +5,26 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from app.config.const.chatbot import MAX_ROUTER_CHARS, NODE_RESPOND
+from app.config.const.chatbot import (
+    GOAL_COMPARE_CVS,
+    GOAL_FIND_JOB,
+    GOAL_GENERAL_QUESTION,
+    GOAL_MATCH_JOB,
+    GOAL_REVIEW_CV,
+    MAX_ROUTER_CHARS,
+    NODE_COMPARE_CVS,
+    NODE_CV_SUBAGENT,
+    NODE_EXTRACT_CV,
+    NODE_EXTRACT_PASTED_JOB,
+    NODE_JOB_SUBAGENT,
+    NODE_MATCH_JOBS_RESULT,
+    NODE_RESPOND,
+    NODE_REVIEW_CV,
+    NODE_SCRAPE_JOBS,
+    TASK_EXTRACT,
+    TASK_MATCH,
+    TASK_SEARCH,
+)
 from app.config.const.chatbot_prompts import (
     CV_PLANNER_DATA_HEADER,
     CV_PLANNER_PROMPT,
@@ -16,13 +35,14 @@ from app.config.const.chatbot_prompts import (
 )
 from app.models.chat_model import ChatModel
 from app.models.chatbot.schemas import (
-    CvPlan,
-    JobPlan,
+    CvIntent,
+    CvPlanStep,
+    JobIntent,
+    JobPlanStep,
     ParentIntent,
     ParentPlan,
     ParentPlanStep,
-    PastedAndMatchJobPlan,
-    SearchAndMatchJobPlan,
+    SingleCvIntent,
 )
 from app.models.chatbot.state import (
     ConversationState,
@@ -52,21 +72,282 @@ class HierarchicalPlanningService:
         self._events = events
         self._chat_model = chat_model
 
+    @staticmethod
+    def _needs_cv_prep(args: dict[str, Any]) -> bool:
+        return any(
+            isinstance(item, dict)
+            and str(item.get("content") or "").strip()
+            and not item.get("features")
+            for item in (args.get("cv") or [])
+        )
+
+    @staticmethod
+    def _parent_step(node: str, expected: str, reason: str) -> ParentPlanStep:
+        return ParentPlanStep(node=node, expected=expected, reason=reason)
+
+    @classmethod
+    def plan_for_goal(
+        cls,
+        intent: ParentIntent | dict[str, Any],
+        args: dict[str, Any] | None = None,
+    ) -> list[ParentPlanStep]:
+        args = args or {}
+        if isinstance(intent, ParentIntent):
+            goal = intent.goal
+        else:
+            goal = str(intent.get("goal") or GOAL_GENERAL_QUESTION)
+        if goal == GOAL_REVIEW_CV:
+            return [
+                cls._parent_step(
+                    NODE_CV_SUBAGENT,
+                    "CV reviewed.",
+                    "User asked to review a CV.",
+                ),
+                cls._parent_step(
+                    NODE_RESPOND,
+                    "Reply with the review.",
+                    "The CV review is ready.",
+                ),
+            ]
+        if goal == GOAL_COMPARE_CVS:
+            return [
+                cls._parent_step(
+                    NODE_CV_SUBAGENT,
+                    "CVs compared.",
+                    "User asked to compare CVs.",
+                ),
+                cls._parent_step(
+                    NODE_RESPOND,
+                    "Reply with the comparison.",
+                    "The CV comparison is ready.",
+                ),
+            ]
+        if goal == GOAL_FIND_JOB:
+            steps: list[ParentPlanStep] = []
+            if cls._needs_cv_prep(args):
+                steps.append(
+                    cls._parent_step(
+                        NODE_CV_SUBAGENT,
+                        "CV features prepared.",
+                        "Job search needs prepared CV data.",
+                    )
+                )
+            steps.extend(
+                [
+                    cls._parent_step(
+                        NODE_JOB_SUBAGENT,
+                        "Jobs found.",
+                        "User asked to find jobs.",
+                    ),
+                    cls._parent_step(
+                        NODE_RESPOND,
+                        "Reply with the jobs.",
+                        "The job search is ready.",
+                    ),
+                ]
+            )
+            return steps
+        if goal == GOAL_MATCH_JOB:
+            steps = []
+            if cls._needs_cv_prep(args):
+                steps.append(
+                    cls._parent_step(
+                        NODE_CV_SUBAGENT,
+                        "CV features prepared.",
+                        "Job matching needs prepared CV data.",
+                    )
+                )
+            steps.extend(
+                [
+                    cls._parent_step(
+                        NODE_JOB_SUBAGENT,
+                        "Jobs matched.",
+                        "User asked to match jobs with a CV.",
+                    ),
+                    cls._parent_step(
+                        NODE_RESPOND,
+                        "Reply with the matches.",
+                        "The job matches are ready.",
+                    ),
+                ]
+            )
+            return steps
+        return [
+            cls._parent_step(
+                NODE_RESPOND,
+                "Reply to the request.",
+                "No CV or job workflow was requested.",
+            )
+        ]
+
+    @staticmethod
+    def _selected_cvs(
+        args: dict[str, Any],
+        cv_ids: list[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        cvs: list[dict[str, Any]] = [
+            item for item in (args.get("cv") or []) if isinstance(item, dict)
+        ]
+        ids: list[str] = [str(value) for value in (cv_ids or []) if str(value)]
+        if not ids:
+            return cvs
+        selected: list[dict[str, Any]] = [
+            item for item in cvs if str(item.get("id") or "") in ids
+        ]
+        return selected or cvs
+
+    @classmethod
+    def _needs_cv_extract(
+        cls,
+        args: dict[str, Any],
+        cv_ids: list[str] | None = None,
+    ) -> bool:
+        return any(
+            str(item.get("content") or "").strip() and not item.get("features")
+            for item in cls._selected_cvs(args, cv_ids)
+        )
+
+    @staticmethod
+    def _cv_step(node: str, expected: str, reason: str) -> CvPlanStep:
+        return CvPlanStep(node=node, expected=expected, reason=reason)
+
+    @classmethod
+    def plan_for_cv_action(
+        cls,
+        intent: CvIntent | dict[str, Any],
+        args: dict[str, Any] | None = None,
+    ) -> list[CvPlanStep]:
+        args = args or {}
+        if isinstance(intent, CvIntent):
+            action = intent.action
+            cv_ids = list(intent.cv_ids)
+        else:
+            action = str(intent.get("action") or GOAL_REVIEW_CV)
+            cv_ids = [
+                str(value) for value in (intent.get("cv_ids") or []) if str(value)
+            ]
+        steps: list[CvPlanStep] = []
+        if action == NODE_EXTRACT_CV or cls._needs_cv_extract(args, cv_ids):
+            steps.append(
+                cls._cv_step(
+                    NODE_EXTRACT_CV,
+                    "CV features prepared.",
+                    "CV features are missing.",
+                )
+            )
+        if action == NODE_COMPARE_CVS:
+            steps.append(
+                cls._cv_step(
+                    NODE_COMPARE_CVS,
+                    "CVs compared.",
+                    "User asked to compare CVs.",
+                )
+            )
+            return steps
+        if action == NODE_REVIEW_CV:
+            steps.append(
+                cls._cv_step(
+                    NODE_REVIEW_CV,
+                    "CV reviewed.",
+                    "User asked to review a CV.",
+                )
+            )
+        return steps or [
+            cls._cv_step(
+                NODE_EXTRACT_CV,
+                "CV features prepared.",
+                "CV features are missing.",
+            )
+        ]
+
+    @staticmethod
+    def _has_jobs(args: dict[str, Any]) -> bool:
+        return any(
+            isinstance(item, dict) and str(item.get("id") or "")
+            for item in (args.get("job") or [])
+        )
+
+    @staticmethod
+    def _cv_features_ready(args: dict[str, Any]) -> bool:
+        return any(
+            isinstance(item, dict) and bool(item.get("features"))
+            for item in (args.get("cv") or [])
+        )
+
+    @classmethod
+    def _needs_job_scrape(cls, args: dict[str, Any]) -> bool:
+        return bool(args.get("need_to_search")) or not cls._has_jobs(args)
+
+    @staticmethod
+    def _job_step(node: str, expected: str, reason: str) -> JobPlanStep:
+        return JobPlanStep(node=node, expected=expected, reason=reason)
+
+    @classmethod
+    def plan_for_job_task(
+        cls,
+        intent: JobIntent | dict[str, Any],
+        args: dict[str, Any] | None = None,
+    ) -> list[JobPlanStep]:
+        args = args or {}
+        if isinstance(intent, JobIntent):
+            task = intent.task
+        else:
+            task = str(intent.get("task") or TASK_SEARCH)
+        if task == TASK_EXTRACT:
+            steps: list[JobPlanStep] = [
+                cls._job_step(
+                    NODE_EXTRACT_PASTED_JOB,
+                    "Pasted job extracted.",
+                    "Pasted job content should be read.",
+                )
+            ]
+            if cls._cv_features_ready(args):
+                steps.append(
+                    cls._job_step(
+                        NODE_MATCH_JOBS_RESULT,
+                        "Jobs matched.",
+                        "User asked to match jobs with a CV.",
+                    )
+                )
+            return steps
+        if task == TASK_MATCH:
+            steps = []
+            if cls._needs_job_scrape(args):
+                steps.append(
+                    cls._job_step(
+                        NODE_SCRAPE_JOBS,
+                        "Jobs found.",
+                        "Job matching needs current jobs.",
+                    )
+                )
+            steps.append(
+                cls._job_step(
+                    NODE_MATCH_JOBS_RESULT,
+                    "Jobs matched.",
+                    "User asked to match jobs with a CV.",
+                )
+            )
+            return steps
+        return [
+            cls._job_step(
+                NODE_SCRAPE_JOBS,
+                "Jobs found.",
+                "User asked to find jobs.",
+            )
+        ]
+
     async def parent_plan_node(self, state: ConversationState) -> dict[str, Any]:
         latest: str = self._state.last_user_text(state)[:MAX_ROUTER_CHARS]
-        if not latest:
-            fallback = ParentPlan(
-                intent=ParentIntent(query="No user query", goal="Respond safely"),
-                plan=[
-                    ParentPlanStep(
-                        node=NODE_RESPOND,
-                        expected="Explain that no user request is available.",
-                        reason="No executable user query was supplied.",
-                    )
-                ],
-            )
-            return fallback.model_dump()
         args: dict[str, Any] = dict(state.get("args") or {})
+        if not latest:
+            intent = ParentIntent(
+                query="No user query",
+                goal=GOAL_GENERAL_QUESTION,
+            )
+            return ParentPlan(
+                intent=intent,
+                plan=self.plan_for_goal(intent, args),
+            ).model_dump()
         context: dict[str, Any] = {
             "query": latest,
             "cv": [
@@ -100,8 +381,8 @@ class HierarchicalPlanningService:
                 if self._messages.message_text(message)
             ],
         }
-        plan: ParentPlan = await self._chat_model.invoke_structured(
-            ParentPlan,
+        intent: ParentIntent = await self._chat_model.invoke_structured(
+            ParentIntent,
             [
                 {"role": "system", "content": PARENT_PLANNER_PROMPT},
                 {
@@ -111,7 +392,10 @@ class HierarchicalPlanningService:
                 },
             ],
         )
-        return plan.model_dump()
+        return ParentPlan(
+            intent=intent,
+            plan=self.plan_for_goal(intent, args),
+        ).model_dump()
 
     async def cv_plan_node(self, state: CvSubagentState) -> dict[str, Any]:
         args: dict[str, Any] = dict(state.get("args") or {})
@@ -131,8 +415,11 @@ class HierarchicalPlanningService:
             ],
             "need_to_extract": int(args.get("need_to_extract") or 0),
         }
-        result: CvPlan = await self._chat_model.invoke_structured(
-            CvPlan,
+        intent_schema: type[CvIntent] = (
+            SingleCvIntent if len(args.get("cv") or []) < 2 else CvIntent
+        )
+        intent: CvIntent = await self._chat_model.invoke_structured(
+            intent_schema,
             [
                 {"role": "system", "content": CV_PLANNER_PROMPT},
                 {
@@ -142,10 +429,11 @@ class HierarchicalPlanningService:
                 },
             ],
         )
-        payload: dict[str, Any] = result.model_dump()
         return {
-            "plan": payload.pop("plan"),
-            "args": {**args, **payload},
+            "plan": [
+                step.model_dump() for step in self.plan_for_cv_action(intent, args)
+            ],
+            "args": {**args, **intent.model_dump()},
         }
 
     @staticmethod
@@ -176,7 +464,7 @@ class HierarchicalPlanningService:
         args: dict[str, Any],
         dependency: dict[str, Any],
         jobs: list[dict[str, Any]],
-    ) -> tuple[dict[str, Any], bool]:
+    ) -> dict[str, Any]:
         has_cv = bool(args.get("cv"))
         pasted_job_available = bool(self._events.pasted_job_content(jobs))
         context: dict[str, Any] = {
@@ -196,49 +484,17 @@ class HierarchicalPlanningService:
             "need_to_search": bool(args.get("need_to_search")),
             "need_to_extract": int(args.get("need_to_extract") or 0),
         }
-        return context, pasted_job_available
-
-    @staticmethod
-    def _job_plan_schema(
-        *,
-        pasted_job_available: bool,
-    ) -> type[JobPlan]:
-        if pasted_job_available:
-            return PastedAndMatchJobPlan
-        return SearchAndMatchJobPlan
-
-    @staticmethod
-    def _merge_job_plan(
-        *,
-        args: dict[str, Any],
-        result: JobPlan,
-    ) -> dict[str, Any]:
-        payload: dict[str, Any] = result.model_dump()
-        search: dict[str, Any] = dict(payload.pop("search") or {})
-        return {
-            "plan": payload.pop("plan"),
-            "args": {**args, **payload, "search": search},
-        }
+        return context
 
     async def job_plan_node(self, state: JobSubagentState) -> dict[str, Any]:
-        # [1] Read current planner state
         args, dependency, jobs = self._job_planner_state(state)
-
-        # [2] Build constrained planner context
-        context, pasted_job_available = self._job_planner_context(
+        context = self._job_planner_context(
             args=args,
             dependency=dependency,
             jobs=jobs,
         )
-
-        # [3] Select the allowed action schema
-        plan_schema = self._job_plan_schema(
-            pasted_job_available=pasted_job_available,
-        )
-
-        # [4] Ask the LLM for the plan
-        result: JobPlan = await self._chat_model.invoke_structured(
-            plan_schema,
+        intent: JobIntent = await self._chat_model.invoke_structured(
+            JobIntent,
             [
                 {"role": "system", "content": JOB_PLANNER_PROMPT},
                 {
@@ -248,6 +504,11 @@ class HierarchicalPlanningService:
                 },
             ],
         )
-
-        # [5] Merge planner output into state
-        return self._merge_job_plan(args=args, result=result)
+        payload: dict[str, Any] = intent.model_dump()
+        search: dict[str, Any] = dict(payload.pop("search") or {})
+        return {
+            "plan": [
+                step.model_dump() for step in self.plan_for_job_task(intent, args)
+            ],
+            "args": {**args, **payload, "search": search},
+        }

@@ -164,6 +164,32 @@ class CvSubagentGraphBuilder:
                     expected_condition={"required_node": NODE_EXTRACT_CV},
                 )
             )
+        expected_action_nodes: list[str] = [
+            str(step.node)
+            for step in self._container.hierarchical.plan_for_cv_action(
+                {
+                    "action": args.get("action"),
+                    "cv_ids": args.get("cv_ids") or [],
+                },
+                args,
+            )
+        ]
+        if nodes == expected_action_nodes:
+            passed.append(
+                self._container.events.validation_entry(
+                    "CV_PLAN_ACTION_CHECK",
+                    "CV plan matches the current action.",
+                )
+            )
+        else:
+            errors.append(
+                self._container.events.validation_error(
+                    "CV_PLAN_ACTION_CHECK",
+                    "CV plan does not match the current action.",
+                    input_condition={"nodes": nodes},
+                    expected_condition={"nodes": expected_action_nodes},
+                )
+            )
         validation = self._container.events.update_validation(
             validation,
             passed=passed,
