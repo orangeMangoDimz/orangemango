@@ -14,7 +14,7 @@ from app.config.const.api_res import (
     MESSAGE_STATUS_COMPLETED,
     MESSAGE_STATUS_FAILED,
 )
-from app.config.const.chatbot import MAX_GRAPH_RECURSION_LIMIT
+from app.config.const.chatbot import MAX_GRAPH_RECURSION_LIMIT, NODE_RESPOND
 from app.data.schema.response import AcceptedMessageResponse
 from app.db.session import Database, postgres_checkpointer_url
 from app.graph.chatbot.graph import build_graph
@@ -338,7 +338,7 @@ class ChatService:
         chunk, metadata = payload
         if not isinstance(metadata, dict):
             return ""
-        if metadata.get("langgraph_node") != "respond":
+        if metadata.get("langgraph_node") != NODE_RESPOND:
             return ""
         return _chunk_text(chunk)
 

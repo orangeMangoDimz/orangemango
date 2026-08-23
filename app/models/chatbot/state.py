@@ -43,6 +43,29 @@ class TimelineEventState(TypedDict, total=False):
     args: dict[str, Any]
 
 
+def merge_timeline(
+    left: list[TimelineEventState] | None,
+    right: list[TimelineEventState] | None,
+) -> list[TimelineEventState]:
+    merged: list[TimelineEventState] = [dict(event) for event in left or []]
+    positions: dict[int, int] = {
+        event["order"]: index
+        for index, event in enumerate(merged)
+        if isinstance(event.get("order"), int)
+    }
+    for value in right or []:
+        event: TimelineEventState = dict(value)
+        order: int | None = event.get("order")
+        if isinstance(order, int) and order in positions:
+            index = positions[order]
+            merged[index] = {**merged[index], **event}
+            continue
+        if isinstance(order, int):
+            positions[order] = len(merged)
+        merged.append(event)
+    return merged
+
+
 class PlanStepState(TypedDict):
     node: str
     expected: str
@@ -77,9 +100,14 @@ class ValidationErrorEntryState(ValidationEntryState):
     details: ValidationDetailsState
 
 
+class DependencyNodeErrorEntryState(ValidationEntryState):
+    type: Literal["DEPENDENCY_NODE_ERROR"]
+    details: ValidationDetailsState
+
+
 class ValidationState(TypedDict):
     passed: list[ValidationEntryState]
-    errors: list[ValidationErrorEntryState]
+    errors: list[ValidationErrorEntryState | DependencyNodeErrorEntryState]
 
 
 class ParentArgsState(TypedDict):
@@ -166,7 +194,7 @@ class ConversationState(TypedDict, total=False):
     messages: Annotated[list[AnyMessage], add_chat_messages]
     response: str | None
     job_list: list[dict[str, Any]]
-    timeline: list[TimelineEventState]
+    timeline: Annotated[list[TimelineEventState], merge_timeline]
     intent: ParentIntentState
     plan: list[PlanStepState]
     args: Annotated[ParentArgsState, merge_maps]

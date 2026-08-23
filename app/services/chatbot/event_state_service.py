@@ -13,14 +13,20 @@ from langgraph.types import Command, RetryPolicy
 from app.config.const.chatbot import (
     MAX_CV_DOCUMENTS,
     NODE_COMPARE_CVS,
+    NODE_EXTRACT_CV,
+    NODE_EXTRACT_PASTED_JOB,
     NODE_MATCH_JOBS,
+    NODE_MATCH_JOBS_RESULT,
     NODE_PARENT_PLANNER,
     NODE_RESPOND,
+    NODE_REVIEW_CV,
     NODE_SCRAPE_JOBS,
+    ROUTE_EXTRACT_JOB,
 )
 from app.models.chatbot.state import (
     ConversationState,
     CvSubagentState,
+    DependencyNodeErrorEntryState,
     FinalResponseState,
     JobSubagentState,
     PlannerDependencyState,
@@ -43,7 +49,12 @@ LOGGER = logging.getLogger(__name__)
 class GraphValidationError(RuntimeError):
     """Stop graph execution while preserving a structured state update."""
 
-    def __init__(self, update: dict[str, Any]) -> None:
+    def __init__(
+        self,
+        update: dict[str, Any],
+        *,
+        output: dict[str, Any] | None = None,
+    ) -> None:
         validation: dict[str, Any] = dict(update.get("validation") or {})
         errors: list[dict[str, Any]] = [
             dict(entry)
@@ -53,8 +64,11 @@ class GraphValidationError(RuntimeError):
         message = "Graph validation failed"
         if errors:
             message = f"{message}: {json.dumps(errors, ensure_ascii=False)}"
+        if output is not None:
+            message = f"{message}; output={json.dumps(output, ensure_ascii=False, default=str)}"
         super().__init__(message)
         self.update = update
+        self.output = output
 
 
 class EventStateService:
@@ -72,7 +86,8 @@ class EventStateService:
         validation: ValidationState | None,
         *,
         passed: list[ValidationEntryState] | None = None,
-        errors: list[ValidationErrorEntryState] | None = None,
+        errors: list[ValidationErrorEntryState | DependencyNodeErrorEntryState]
+        | None = None,
     ) -> ValidationState:
         current: dict[str, Any] = {}
         buckets: dict[str, str] = {}
@@ -116,6 +131,45 @@ class EventStateService:
         }
 
     @staticmethod
+    def dependency_node_error(
+        code: str,
+        message: str,
+        *,
+        input_node: str,
+        expected_node: str,
+    ) -> DependencyNodeErrorEntryState:
+        return {
+            "type": "DEPENDENCY_NODE_ERROR",
+            "code": code,
+            "message": message,
+            "details": {
+                "input": {"node": input_node},
+                "expected": {"node": expected_node},
+            },
+        }
+
+    @staticmethod
+    def remove_validation_error(
+        validation: ValidationState | None,
+        code: str,
+    ) -> ValidationState:
+        return {
+            "passed": list((validation or {}).get("passed") or []),
+            "errors": [
+                dict(entry)
+                for entry in (validation or {}).get("errors") or []
+                if entry.get("code") != code
+            ],
+        }
+
+    @staticmethod
+    def has_blocking_errors(validation: ValidationState | None) -> bool:
+        return any(
+            entry.get("type") != "DEPENDENCY_NODE_ERROR"
+            for entry in (validation or {}).get("errors") or []
+        )
+
+    @staticmethod
     def retry_policy() -> RetryPolicy:
         return RetryPolicy(
             max_attempts=3,
@@ -134,7 +188,12 @@ class EventStateService:
         state: dict[str, Any],
         error: NodeError,
     ) -> Command:
-        destination = END if error.node == NODE_RESPOND else NODE_RESPOND
+        if error.node == NODE_RESPOND:
+            destination = END
+        elif error.node == NODE_PARENT_PLANNER:
+            destination = NODE_RESPOND
+        else:
+            destination = NODE_PARENT_PLANNER
         return Command(update=self._error_update(state, error), goto=destination)
 
     def _error_update(
@@ -173,8 +232,10 @@ class EventStateService:
         }
 
     @staticmethod
-    def raise_validation(update: dict[str, Any]) -> None:
-        raise GraphValidationError(update)
+    def raise_validation(
+        update: dict[str, Any], *, output: dict[str, Any] | None = None
+    ) -> None:
+        raise GraphValidationError(update, output=output)
 
     def raise_execution_failure(
         self,
@@ -183,6 +244,7 @@ class EventStateService:
         node: str,
         failure_count: int,
         args: dict[str, Any] | None = None,
+        output: dict[str, Any] | None = None,
     ) -> None:
         validation = self.update_validation(
             state.get("validation"),
@@ -209,7 +271,7 @@ class EventStateService:
         }
         if args is not None:
             update["args"] = args
-        self.raise_validation(update)
+        self.raise_validation(update, output=output)
 
     @staticmethod
     def append_event(
@@ -518,14 +580,14 @@ class EventStateService:
             for event in raw_timeline
         ]
         nodes: set[str] = {str(event.get("node") or "") for event in timeline}
-        match_nodes: set[str] = {NODE_MATCH_JOBS, "match_jobs"}
+        match_nodes: set[str] = {NODE_MATCH_JOBS_RESULT, NODE_MATCH_JOBS}
         wanted_cv: set[str] = {str(value) for value in intent.get("cv_ids") or []}
         wanted_job: set[str] = {str(value) for value in intent.get("job_ids") or []}
         visible_cv: list[dict[str, Any]] = []
         if not match_nodes.intersection(nodes) and nodes & {
-            "extract_cv",
-            "review_cv",
-            "compare_cvs",
+            NODE_EXTRACT_CV,
+            NODE_REVIEW_CV,
+            NODE_COMPARE_CVS,
         }:
             visible_cv = [
                 self._public_cv(item)
@@ -540,7 +602,7 @@ class EventStateService:
                 for item in (args.get("job") or [])
                 if isinstance(item, dict) and str(item.get("id") or "") in wanted_job
             ]
-        elif nodes & {"search_jobs", "extract_job", "extract_pasted_job"}:
+        elif nodes & {NODE_SCRAPE_JOBS, ROUTE_EXTRACT_JOB, NODE_EXTRACT_PASTED_JOB}:
             visible_job = [
                 self._public_job(item)
                 for item in (args.get("job") or [])
@@ -576,7 +638,7 @@ class EventStateService:
                     ],
                     "result_count": len(visible_job_ids),
                 }
-            elif raw.get("node") == NODE_MATCH_JOBS and visible_job_ids:
+            elif raw.get("node") == NODE_MATCH_JOBS_RESULT and visible_job_ids:
                 event["args"] = {
                     "job_ids": [
                         value

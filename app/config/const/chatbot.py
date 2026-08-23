@@ -59,6 +59,11 @@ MAX_ACTION_RESULT_CHARS: int = 6000
 PDF_UPLOAD_MARKER: str = "[PDF CV uploaded separately]"
 
 # [Main graph nodes]
+NODE_INGEST_INPUT: str = "ingest_input"
+NODE_SUMMARIZE_CONVERSATION: str = "summarize_conversation"
+NODE_REQUEST_ROUTER: str = "request_router"
+NODE_WORKFLOW_PLANNER: str = "workflow_planner"
+NODE_VALIDATE_PLAN: str = "validate_plan"
 NODE_PARENT_PLANNER: str = "parent_planner"
 NODE_CV_SUBAGENT: str = "cv_subagent"
 NODE_JOB_SUBAGENT: str = "job_subagent"
@@ -69,11 +74,13 @@ NODE_EXTRACT_CV: str = "extract_cv"
 NODE_REVIEW_CV: str = "review_cv"
 NODE_COMPARE_CVS: str = "compare_cvs"
 NODE_CV_PLANNER: str = "cv_planner"
+NODE_MISSING_CV: str = "missing_cv"
 
 # [Job subagent nodes]
 NODE_SCRAPE_JOBS: str = "scrape_jobs"
 NODE_EXTRACT_PASTED_JOB: str = "extract_pasted_job"
-NODE_MATCH_JOBS: str = "match_jobs_result_with_user_cv"
+NODE_MATCH_JOBS: str = "match_jobs"
+NODE_MATCH_JOBS_RESULT: str = "match_jobs_result_with_user_cv"
 NODE_JOB_PLANNER: str = "job_planner"
 
 # [Route and action names]
@@ -87,6 +94,20 @@ ROUTE_MATCH_JOBS: str = "match_jobs"
 
 # [Conditional edge sentinel]
 BRANCH_END: str = "end"
+
+# [Planner node listings]
+PARENT_PLANNER_NODES: frozenset[str] = frozenset(
+    {NODE_CV_SUBAGENT, NODE_JOB_SUBAGENT, NODE_RESPOND}
+)
+CV_PLANNER_NODES: frozenset[str] = frozenset(
+    {NODE_EXTRACT_CV, NODE_REVIEW_CV, NODE_COMPARE_CVS}
+)
+JOB_PLANNER_NODES: frozenset[str] = frozenset(
+    {NODE_SCRAPE_JOBS, NODE_EXTRACT_PASTED_JOB, NODE_MATCH_JOBS_RESULT}
+)
+STUDIO_JOB_PLANNER_NODES: frozenset[str] = frozenset(
+    {NODE_SCRAPE_JOBS, NODE_EXTRACT_PASTED_JOB, NODE_MATCH_JOBS}
+)
 
 CV_FEATURE_INTENTS: frozenset[str] = frozenset(
     {

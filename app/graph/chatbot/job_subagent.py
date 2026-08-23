@@ -8,11 +8,15 @@ from langgraph.graph import END, START, StateGraph
 
 from app.config.const.chatbot import (
     BRANCH_END,
+    JOB_PLANNER_NODES,
+    NODE_CV_SUBAGENT,
     NODE_EXTRACT_PASTED_JOB,
     NODE_JOB_PLANNER,
-    NODE_MATCH_JOBS,
+    NODE_JOB_SUBAGENT,
+    NODE_MATCH_JOBS_RESULT,
     NODE_SCRAPE_JOBS,
 )
+from app.config.const.chatbot_errors import ERROR_JOB_CV_FEATURES_REQUIRED
 from app.graph.chatbot.container import ChatbotContainer
 from app.models.chatbot.state import (
     JobActionState,
@@ -25,9 +29,7 @@ from app.models.chatbot.state import (
 class JobSubagentGraphBuilder:
     """Plan and execute job nodes selected from a parent dependency."""
 
-    ALLOWED_NODES: frozenset[str] = frozenset(
-        {NODE_SCRAPE_JOBS, NODE_EXTRACT_PASTED_JOB, NODE_MATCH_JOBS}
-    )
+    ALLOWED_NODES: frozenset[str] = JOB_PLANNER_NODES
 
     def __init__(self, *, container: ChatbotContainer) -> None:
         self._container = container
@@ -111,13 +113,17 @@ class JobSubagentGraphBuilder:
                     },
                 )
             )
-        if NODE_MATCH_JOBS in nodes and not (args.get("cv") or []):
+        cv_features_ready: bool = any(
+            isinstance(item, dict) and bool(item.get("features"))
+            for item in args.get("cv") or []
+        )
+        if NODE_MATCH_JOBS_RESULT in nodes and not cv_features_ready:
             errors.append(
-                self._container.events.validation_error(
-                    "JOB_CV_REQUIRED_CHECK",
-                    "Job matching requires at least one CV.",
-                    input_condition={"cv_count": 0, "nodes": nodes},
-                    expected_condition={"minimum_cv_count": 1},
+                self._container.events.dependency_node_error(
+                    ERROR_JOB_CV_FEATURES_REQUIRED,
+                    "Job matching requires prepared CV data.",
+                    input_node=NODE_JOB_SUBAGENT,
+                    expected_node=NODE_CV_SUBAGENT,
                 )
             )
         if NODE_SCRAPE_JOBS in nodes:
@@ -196,12 +202,6 @@ class JobSubagentGraphBuilder:
         update: dict[str, Any] = await self._container.hierarchical.job_plan_node(state)
         planned: JobSubagentState = self._validate_plan({**state, **update})
         validation_errors: bool = bool((planned.get("validation") or {}).get("errors"))
-        needs_cv: bool = any(
-            step.get("node") == NODE_MATCH_JOBS for step in planned.get("plan") or []
-        ) and not any(
-            isinstance(item, dict) and item.get("features")
-            for item in (planned.get("args") or {}).get("cv") or []
-        )
         result: dict[str, Any] = {
             **update,
             "args": dict(planned.get("args") or {}),
@@ -209,21 +209,11 @@ class JobSubagentGraphBuilder:
             "timeline": self._container.events.append_event(
                 timeline,
                 node=NODE_JOB_PLANNER,
-                status=(
-                    "failed"
-                    if validation_errors
-                    else "pending"
-                    if needs_cv
-                    else "success"
-                ),
+                status="failed" if validation_errors else "success",
                 summary=(
                     "Job planning failed validation."
                     if validation_errors
-                    else (
-                        "CV preparation is required before job matching."
-                        if needs_cv
-                        else "Job execution plan created."
-                    )
+                    else "Job execution plan created."
                 ),
             ),
         }
@@ -355,6 +345,7 @@ class JobSubagentGraphBuilder:
                 node=NODE_SCRAPE_JOBS,
                 failure_count=len(failures),
                 args=args,
+                output=update,
             )
         return {
             "args": args,
@@ -415,7 +406,7 @@ class JobSubagentGraphBuilder:
         if failures:
             self._container.events.raise_execution_failure(
                 state,
-                node=NODE_MATCH_JOBS,
+                node=NODE_MATCH_JOBS_RESULT,
                 failure_count=len(failures),
                 args=args,
             )
@@ -423,7 +414,7 @@ class JobSubagentGraphBuilder:
             "args": args,
             "timeline": self._container.events.append_event(
                 list(state.get("timeline") or []),
-                node=NODE_MATCH_JOBS,
+                node=NODE_MATCH_JOBS_RESULT,
                 status="success",
                 summary=(
                     f"{len(matches)} job match(es) evaluated: "
@@ -469,12 +460,16 @@ class JobSubagentGraphBuilder:
             self._extract,
             input_schema=JobActionState,
         )
-        builder.add_node(NODE_MATCH_JOBS, self._match, input_schema=JobActionState)
+        builder.add_node(
+            NODE_MATCH_JOBS_RESULT,
+            self._match,
+            input_schema=JobActionState,
+        )
         builder.add_edge(START, NODE_JOB_PLANNER)
         destinations: dict[str, str] = {
             NODE_SCRAPE_JOBS: NODE_SCRAPE_JOBS,
             NODE_EXTRACT_PASTED_JOB: NODE_EXTRACT_PASTED_JOB,
-            NODE_MATCH_JOBS: NODE_MATCH_JOBS,
+            NODE_MATCH_JOBS_RESULT: NODE_MATCH_JOBS_RESULT,
             BRANCH_END: END,
         }
         builder.add_conditional_edges(NODE_JOB_PLANNER, self._next_node, destinations)
@@ -484,5 +479,9 @@ class JobSubagentGraphBuilder:
             self._next_node,
             destinations,
         )
-        builder.add_conditional_edges(NODE_MATCH_JOBS, self._next_node, destinations)
-        return builder.compile(name="job_subagent")
+        builder.add_conditional_edges(
+            NODE_MATCH_JOBS_RESULT,
+            self._next_node,
+            destinations,
+        )
+        return builder.compile(name=NODE_JOB_SUBAGENT)
