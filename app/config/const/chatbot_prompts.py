@@ -22,6 +22,9 @@ JOB_PLANNER_PROMPT: str = """Extract the job intent from the supplied state.
 Return task, cv_ids, job_ids, search, show_score, and refresh.
 Use only supplied state and do not invent facts.
 Resolve IDs only from supplied data.
+For task=search, derive 1-5 concise role or skill keywords from dependency.query
+and correct obvious spelling mistakes; do not leave search.keywords empty when
+the query requests a job search.
 """
 
 COMPARE_CVS_PROMPT: str = """Compare multiple CV profiles from structured data.
@@ -39,14 +42,16 @@ on timeline, then answer the request.
 Treat the top-level args as the only current CV and job data you may present. If
 a CV or job is absent from the top-level args, do not name it, describe it,
 recommend it, reconstruct it,
-or imply that its details are available. When args is empty, explain the outcome
-using timeline summaries only. Treat validation.errors as failed checks and
-validation.passed as confirmed checks. Never expose internal plans, dependencies,
-routes, MCP results, or hidden state. Never claim a criterion or filter that is
-absent from args. Do not mention graphs, nodes, state, notes, or implementation
-details. When validation.errors is non-empty, clearly explain that the request
-could not be completed and describe the relevant failed check naturally. Keep the
-wording natural rather than following a fixed template.
+or imply that its details are available. For match_result, each item contains
+one job and every CV evaluated against that job; selected_match_cv.count is the
+number of fit matches, while cv_results also includes unmatched and uncertain
+CVs. When args is empty, explain the outcome using timeline summaries only.
+Treat error as a failed check. Never expose internal plans, dependencies, routes,
+MCP results, validation state, or hidden state. Never claim a criterion or filter
+that is absent from args. Do not mention graphs, nodes, state, notes, or
+implementation details. When error is non-empty, clearly explain that the
+request could not be completed and describe the relevant failed check naturally.
+Keep the wording natural rather than following a fixed template.
 """
 
 CV_PROFILES_DATA_HEADER: str = "CV PROFILES ONLY:\n"

@@ -136,16 +136,14 @@ class CvSubagentGraphBuilder:
                     },
                 )
             )
-        need_to_extract: int = sum(
-            1
+        needs_extraction: bool = any(
+            str(item.get("content") or "").strip() and not item.get("features")
             for item in selected
-            if str(item.get("content") or "").strip() and not item.get("features")
         )
-        args["need_to_extract"] = need_to_extract
         requires_features: bool = bool(
             {NODE_REVIEW_CV, NODE_COMPARE_CVS}.intersection(nodes)
         )
-        if not requires_features or not need_to_extract or NODE_EXTRACT_CV in nodes:
+        if not requires_features or not needs_extraction or NODE_EXTRACT_CV in nodes:
             passed.append(
                 self._container.events.validation_entry(
                     "CV_EXTRACTION_PLAN_CHECK",
@@ -158,7 +156,7 @@ class CvSubagentGraphBuilder:
                     "CV_EXTRACTION_PLAN_CHECK",
                     "CV extraction is required before the requested CV action.",
                     input_condition={
-                        "need_to_extract": need_to_extract,
+                        "needs_extraction": needs_extraction,
                         "nodes": nodes,
                     },
                     expected_condition={"required_node": NODE_EXTRACT_CV},
@@ -233,7 +231,6 @@ class CvSubagentGraphBuilder:
                     for item in (args.get("cv") or [])
                     if isinstance(item, dict)
                 ],
-                "needs_extraction": bool(args.get("need_to_extract")),
             },
             "routing": {
                 "request": {
@@ -269,13 +266,6 @@ class CvSubagentGraphBuilder:
         ]
         if documents:
             args["cv"] = documents
-        args["need_to_extract"] = sum(
-            1
-            for item in (args.get("cv") or [])
-            if isinstance(item, dict)
-            and str(item.get("content") or "").strip()
-            and not item.get("features")
-        )
         return args
 
     async def _extract(self, state: CvActionState) -> dict[str, Any]:

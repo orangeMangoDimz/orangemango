@@ -28,7 +28,14 @@ from app.models.chatbot.literals import (
 
 
 class ScrapeRequest(BaseModel):
-    keywords: list[str] = Field(default_factory=list, max_length=5)
+    keywords: list[str] = Field(
+        default_factory=list,
+        max_length=5,
+        description=(
+            "For a search task, derive concise role or skill terms from the supplied "
+            "user query and correct obvious spelling mistakes."
+        ),
+    )
     sites: list[str] = Field(default_factory=list, max_length=5)
     max_age_hours: int | None = Field(default=None, ge=1, le=720)
 
@@ -65,6 +72,7 @@ class JobPlanStep(PlanStep):
             "jobs against prepared CV data."
         )
     )
+    args: dict[str, Any] | None = None
 
 
 class ParentIntent(BaseModel):

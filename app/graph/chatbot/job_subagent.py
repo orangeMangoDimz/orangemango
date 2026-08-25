@@ -127,7 +127,16 @@ class JobSubagentGraphBuilder:
                 )
             )
         if NODE_SCRAPE_JOBS in nodes:
-            search: dict[str, Any] = dict(args.get("search") or {})
+            search_step: dict[str, Any] = next(
+                (
+                    step
+                    for step in plan
+                    if str(step.get("node") or "") == NODE_SCRAPE_JOBS
+                ),
+                {},
+            )
+            step_args: dict[str, Any] = dict(search_step.get("args") or {})
+            search: dict[str, Any] = dict(step_args.get("search") or {})
             keywords: list[str] = [
                 str(value).strip()
                 for value in (search.get("keywords") or [])
@@ -152,7 +161,7 @@ class JobSubagentGraphBuilder:
                     if keywords:
                         break
             search["keywords"] = keywords
-            args["search"] = search
+            search_step["args"] = {"search": search}
             if keywords:
                 passed.append(
                     self._container.events.validation_entry(
@@ -218,7 +227,12 @@ class JobSubagentGraphBuilder:
             passed=passed,
             errors=errors,
         )
-        return {**state, "args": args, "validation": validation}
+        return {
+            **state,
+            "args": args,
+            "plan": plan,
+            "validation": validation,
+        }
 
     async def _plan(self, state: JobSubagentState) -> dict[str, Any]:
         timeline = list(state.get("timeline") or [])
@@ -227,7 +241,10 @@ class JobSubagentGraphBuilder:
         validation_errors: bool = bool((planned.get("validation") or {}).get("errors"))
         result: dict[str, Any] = {
             **update,
-            "args": dict(planned.get("args") or {}),
+            "args": {
+                "cv": list((planned.get("args") or {}).get("cv") or []),
+                "job": list((planned.get("args") or {}).get("job") or []),
+            },
             "validation": dict(planned.get("validation") or {}),
             "timeline": self._container.events.append_event(
                 timeline,
@@ -244,12 +261,47 @@ class JobSubagentGraphBuilder:
             self._container.events.raise_validation(result)
         return result
 
-    def _conversation_state(self, state: JobActionState) -> dict[str, Any]:
+    def _conversation_state(
+        self,
+        state: JobActionState,
+        *,
+        all_cvs: bool = False,
+        node: str | None = None,
+    ) -> dict[str, Any]:
         args: dict[str, Any] = dict(state.get("args") or {})
-        cv_ids: list[str] = list(args.get("cv_ids") or [])
-        job_ids: list[str] = list(args.get("job_ids") or [])
+        all_cv_ids: list[str] = [
+            str(item.get("id") or "")
+            for item in (args.get("cv") or [])
+            if isinstance(item, dict) and item.get("id")
+        ]
+        dependency: dict[str, Any] = dict(state.get("dependency") or {})
+        cv_ids: list[str] = (
+            all_cv_ids if all_cvs else list(dependency.get("cv_ids") or [])
+        )
+        job_ids: list[str] = list(dependency.get("job_ids") or [])
         pasted_job_content = self._container.events.pasted_job_content(
             [item for item in (args.get("job") or []) if isinstance(item, dict)]
+        )
+        plan_args: dict[str, Any] = next(
+            (
+                dict(step.get("args") or {})
+                for step in (state.get("plan") or [])
+                if node and str(step.get("node") or "") == node
+            ),
+            {},
+        )
+        search_request: dict[str, Any] = dict(plan_args.get("search") or {})
+        task: str = {
+            NODE_SCRAPE_JOBS: "search",
+            NODE_EXTRACT_PASTED_JOB: "extract",
+            NODE_MATCH_JOBS_RESULT: "match",
+        }.get(node or "", "none")
+        source: str = (
+            "pasted"
+            if pasted_job_content
+            else "search"
+            if node == NODE_SCRAPE_JOBS
+            else "existing"
         )
         return {
             "cv": {
@@ -265,25 +317,21 @@ class JobSubagentGraphBuilder:
                     for item in (args.get("job") or [])
                     if isinstance(item, dict)
                 ],
-                "scrape_request": dict(args.get("search") or {}),
-                "scrape_total": int(args.get("scrape_total") or 0),
-                "scrape_truncated": bool(args.get("scrape_truncated")),
-                "active_job_keys": list(args.get("active_job_keys") or []),
-                "matches": list(args.get("matches") or []),
+                "scrape_request": search_request,
             },
             "routing": {
                 "request": {
                     "job": {
-                        "task": args.get("source") or "none",
-                        "response": args.get("response") or "none",
-                        "source": args.get("source") or "none",
+                        "task": task,
+                        "response": "none",
+                        "source": source,
                         "input": pasted_job_content or None,
-                        "refresh": bool(args.get("refresh")),
-                        "scrape": dict(args.get("search") or {}),
+                        "refresh": False,
+                        "scrape": search_request,
                     },
                     "score": {
-                        "requested": bool(args.get("show_score")),
-                        "visible": bool(args.get("show_score")),
+                        "requested": False,
+                        "visible": False,
                     },
                 },
                 "targets": {
@@ -323,16 +371,10 @@ class JobSubagentGraphBuilder:
             self._container.events.job_item(item, index)
             for index, item in enumerate(results)
         ]
-        for key in (
-            "scrape_total",
-            "scrape_truncated",
-            "active_job_keys",
-            "matches",
-        ):
-            if key in jobs_update:
-                args[key] = jobs_update[key]
         matches: list[dict[str, Any]] = [
-            item for item in (args.get("matches") or []) if isinstance(item, dict)
+            item
+            for item in (jobs_update.get("matches") or [])
+            if isinstance(item, dict)
         ]
         score_by_job: dict[str, Any] = {
             str(item.get("job_key") or ""): item.get("score") for item in matches
@@ -340,20 +382,17 @@ class JobSubagentGraphBuilder:
         for item in args.get("job") or []:
             if isinstance(item, dict) and str(item.get("id") or "") in score_by_job:
                 item["match"] = score_by_job[str(item.get("id") or "")]
-        args["need_to_search"] = not bool(args.get("job"))
-        args["need_to_extract"] = sum(
-            1
-            for item in (args.get("job") or [])
-            if isinstance(item, dict)
-            and (item.get("validation_status") != "valid" or not item.get("features"))
-        )
         return args
 
     async def _search(self, state: JobActionState) -> dict[str, Any]:
+        conversation_state = self._conversation_state(
+            state,
+            node=NODE_SCRAPE_JOBS,
+        )
         update: dict[
             str, Any
         ] = await self._container.job_workflow.scrape_jobs_with_mcp(
-            self._conversation_state(state)  # type: ignore[arg-type]
+            conversation_state  # type: ignore[arg-type]
         )
         failures: list[str] = list(update.get("errors") or [])
         args: dict[str, Any] = self._updated_args(state, update)
@@ -378,7 +417,9 @@ class JobSubagentGraphBuilder:
                 status="success",
                 summary=f"{len(job_ids)} job(s) are currently available.",
                 args={
-                    "search": dict(args.get("search") or {}),
+                    "search": dict(
+                        conversation_state.get("jobs", {}).get("scrape_request") or {}
+                    ),
                     "job_ids": job_ids,
                     "result_count": len(job_ids),
                 },
@@ -387,7 +428,10 @@ class JobSubagentGraphBuilder:
 
     async def _extract(self, state: JobActionState) -> dict[str, Any]:
         update: dict[str, Any] = await self._container.job_workflow.extract_pasted_job(
-            self._conversation_state(state)  # type: ignore[arg-type]
+            self._conversation_state(
+                state,
+                node=NODE_EXTRACT_PASTED_JOB,
+            )  # type: ignore[arg-type]
         )
         failures: list[str] = list(update.get("errors") or [])
         args: dict[str, Any] = self._updated_args(state, update)
@@ -412,12 +456,18 @@ class JobSubagentGraphBuilder:
         update: dict[
             str, Any
         ] = await self._container.job_workflow.calculate_job_matches(
-            self._conversation_state(state)  # type: ignore[arg-type]
+            self._conversation_state(
+                state,
+                all_cvs=True,
+                node=NODE_MATCH_JOBS_RESULT,
+            )  # type: ignore[arg-type]
         )
         failures: list[str] = list(update.get("errors") or [])
         args: dict[str, Any] = self._updated_args(state, update)
         matches: list[dict[str, Any]] = [
-            item for item in (args.get("matches") or []) if isinstance(item, dict)
+            item
+            for item in ((update.get("jobs") or {}).get("matches") or [])
+            if isinstance(item, dict)
         ]
         verdicts: list[str] = [
             str((item.get("score") or {}).get("fit_verdict") or "uncertain")
@@ -445,9 +495,14 @@ class JobSubagentGraphBuilder:
                     f"{uncertain_count} uncertain."
                 ),
                 args={
-                    "cv_ids": list(args.get("cv_ids") or []),
-                    "job_ids": list(args.get("job_ids") or []),
-                    "matches": matches,
+                    "match_result": self._container.events.grouped_match_results(
+                        matches,
+                        [
+                            item
+                            for item in (args.get("job") or [])
+                            if isinstance(item, dict)
+                        ],
+                    ),
                 },
             ),
         }

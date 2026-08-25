@@ -13,16 +13,15 @@ from langgraph.types import Command, RetryPolicy
 from app.config.const.chatbot import (
     GOAL_FIND_JOB,
     MAX_CV_DOCUMENTS,
-    NODE_COMPARE_CVS,
     NODE_MATCH_JOBS_RESULT,
     NODE_PARENT_PLANNER,
     NODE_RESPOND,
-    NODE_SCRAPE_JOBS,
 )
 from app.models.chatbot.state import (
     ConversationState,
     CvSubagentState,
     DependencyNodeErrorEntryState,
+    FinalResponseArgsState,
     FinalResponseState,
     JobSubagentState,
     PlannerDependencyState,
@@ -469,12 +468,6 @@ class EventStateService:
             "dependency": self.dependency(dict(state.get("intent") or {}), step),
             "args": {
                 "cv": cvs,
-                "need_to_extract": sum(
-                    1
-                    for item in cvs
-                    if str(item.get("content") or "").strip()
-                    and not item.get("features")
-                ),
             },
             "validation": dict(state.get("validation") or self.empty_validation()),
         }
@@ -493,7 +486,7 @@ class EventStateService:
         ]
         pasted_job_content = self.pasted_job_content(jobs)
         intent: dict[str, Any] = dict(state.get("intent") or {})
-        need_to_search: bool = str(intent.get("goal") or "") == GOAL_FIND_JOB
+        search_requested: bool = str(intent.get("goal") or "") == GOAL_FIND_JOB
         return {
             "timeline": list(state.get("timeline") or []),
             "dependency": self.dependency(intent, step),
@@ -504,15 +497,8 @@ class EventStateService:
                     "pasted"
                     if pasted_job_content
                     else "search"
-                    if need_to_search
+                    if search_requested
                     else "existing"
-                ),
-                "need_to_search": need_to_search,
-                "need_to_extract": sum(
-                    1
-                    for item in jobs
-                    if item.get("validation_status") != "valid"
-                    or not item.get("features")
                 ),
             },
             "validation": dict(state.get("validation") or self.empty_validation()),
@@ -530,9 +516,13 @@ class EventStateService:
 
     @staticmethod
     def strip_subagent_state(state: dict[str, Any]) -> dict[str, Any]:
+        args: dict[str, Any] = dict(state.get("args") or {})
         return {
             "timeline": list(state.get("timeline") or []),
-            "args": dict(state.get("args") or {}),
+            "args": {
+                "cv": list(args.get("cv") or []),
+                "job": list(args.get("job") or []),
+            },
             "validation": dict(state.get("validation") or {}),
         }
 
@@ -576,6 +566,56 @@ class EventStateService:
             and (not wanted_ids or str(item.get("id") or "") in wanted_ids)
         ]
 
+    @classmethod
+    def grouped_match_results(
+        cls,
+        matches: list[dict[str, Any]],
+        jobs: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        jobs_by_id: dict[str, dict[str, Any]] = {
+            str(item.get("id") or ""): cls._public_job(item)
+            for item in jobs
+            if isinstance(item, dict) and item.get("id")
+        }
+        grouped: dict[str, dict[str, Any]] = {}
+        for match in matches:
+            if not isinstance(match, dict):
+                continue
+            job_key: str = str(match.get("job_key") or "")
+            if not job_key:
+                continue
+            result: dict[str, Any] | None = grouped.get(job_key)
+            if result is None:
+                job: dict[str, Any] = dict(jobs_by_id.get(job_key) or {})
+                if not job:
+                    card: Any = match.get("job_card")
+                    job = dict(card) if isinstance(card, dict) else {}
+                result = {
+                    "order": len(grouped) + 1,
+                    "job": job,
+                    "cv": {
+                        "order": 1,
+                        "selected_match_cv": {
+                            "order": 1,
+                            "count": 0,
+                            "cv_results": [],
+                        },
+                    },
+                }
+                grouped[job_key] = result
+            score: dict[str, Any] = dict(match.get("score") or {})
+            selected: dict[str, Any] = result["cv"]["selected_match_cv"]
+            if score.get("fit_verdict") == "yes":
+                selected["count"] += 1
+            selected["cv_results"].append(
+                {
+                    "order": len(selected["cv_results"]) + 1,
+                    "cv_id": str(match.get("cv_id") or ""),
+                    "detail": score,
+                }
+            )
+        return list(grouped.values())
+
     def final_projection(self, state: ConversationState) -> FinalResponseState:
         args: dict[str, Any] = dict(state.get("args") or {})
         intent: dict[str, Any] = dict(state.get("intent") or {})
@@ -590,7 +630,14 @@ class EventStateService:
             }
             for event in raw_timeline
         ]
-        wanted_cv: set[str] = {str(value) for value in intent.get("cv_ids") or []}
+        match_node_present: bool = any(
+            event.get("node") == NODE_MATCH_JOBS_RESULT for event in raw_timeline
+        )
+        wanted_cv: set[str] = (
+            set()
+            if match_node_present
+            else {str(value) for value in intent.get("cv_ids") or []}
+        )
         wanted_job: set[str] = {str(value) for value in intent.get("job_ids") or []}
         visible_cv: list[dict[str, Any]] = self._visible_items(
             list(args.get("cv") or []),
@@ -602,55 +649,33 @@ class EventStateService:
             wanted_job,
             self._public_job,
         )
-        visible_cv_ids: set[str] = {
-            str(item.get("id") or "") for item in visible_cv if item.get("id")
-        }
-        visible_job_ids: set[str] = {
-            str(item.get("id") or "") for item in visible_job if item.get("id")
-        }
-        for event, raw in zip(timeline, raw_timeline, strict=True):
+        match_result: list[dict[str, Any]] = []
+        for raw in raw_timeline:
+            if raw.get("node") != NODE_MATCH_JOBS_RESULT:
+                continue
             event_args: Any = raw.get("args")
             if not isinstance(event_args, dict):
                 continue
-            if raw.get("node") == NODE_COMPARE_CVS and visible_cv_ids:
-                event["args"] = {
-                    "cv_ids": [
-                        value
-                        for value in (event_args.get("cv_ids") or [])
-                        if str(value) in visible_cv_ids
-                    ],
-                    "comparison": event_args.get("comparison"),
-                }
-            elif raw.get("node") == NODE_SCRAPE_JOBS and visible_job_ids:
-                event["args"] = {
-                    "search": dict(event_args.get("search") or {}),
-                    "job_ids": [
-                        value
-                        for value in (event_args.get("job_ids") or [])
-                        if str(value) in visible_job_ids
-                    ],
-                    "result_count": len(visible_job_ids),
-                }
-            elif raw.get("node") == NODE_MATCH_JOBS_RESULT and visible_job_ids:
-                event["args"] = {
-                    "job_ids": [
-                        value
-                        for value in (event_args.get("job_ids") or [])
-                        if str(value) in visible_job_ids
-                    ],
-                    "matches": [
-                        {
-                            key: value
-                            for key, value in match.items()
-                            if key not in {"cv_id", "cv_filename"}
-                        }
-                        for match in (event_args.get("matches") or [])
-                        if isinstance(match, dict)
-                        and str(match.get("job_key") or "") in visible_job_ids
-                    ],
-                }
+            raw_matches: list[dict[str, Any]] = [
+                match
+                for match in (event_args.get("matches") or [])
+                if isinstance(match, dict)
+            ]
+            match_result = (
+                list(event_args.get("match_result") or [])
+                if isinstance(event_args.get("match_result"), list)
+                else self.grouped_match_results(raw_matches, visible_job)
+            )
+        validation: dict[str, Any] = dict(state.get("validation") or {})
+        if match_node_present:
+            output_args: FinalResponseArgsState = {
+                "order": 1,
+                "match_result": match_result,
+            }
+        else:
+            output_args = {"cv": visible_cv, "job": visible_job}
         return {
             "timeline": timeline,
-            "args": {"cv": visible_cv, "job": visible_job},
-            "validation": dict(state.get("validation") or self.empty_validation()),
+            "args": output_args,
+            "error": validation.get("errors") or None,
         }

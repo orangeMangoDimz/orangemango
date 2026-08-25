@@ -148,6 +148,14 @@ class HierarchicalPlanningService:
             )
             return steps
         if goal == GOAL_MATCH_JOB:
+            if not cls._cv_features_ready(args) and not cls._needs_cv_prep(args):
+                return [
+                    cls._parent_step(
+                        NODE_RESPOND,
+                        "Reply to the request.",
+                        "Job matching needs prepared CV data.",
+                    )
+                ]
             steps = []
             if cls._needs_cv_prep(args):
                 steps.append(
@@ -276,11 +284,16 @@ class HierarchicalPlanningService:
 
     @classmethod
     def _needs_job_scrape(cls, args: dict[str, Any]) -> bool:
-        return bool(args.get("need_to_search")) or not cls._has_jobs(args)
+        return str(args.get("source") or "") == "search" or not cls._has_jobs(args)
 
     @staticmethod
-    def _job_step(node: str, expected: str, reason: str) -> JobPlanStep:
-        return JobPlanStep(node=node, expected=expected, reason=reason)
+    def _job_step(
+        node: str,
+        expected: str,
+        reason: str,
+        args: dict[str, Any] | None = None,
+    ) -> JobPlanStep:
+        return JobPlanStep(node=node, expected=expected, reason=reason, args=args)
 
     @classmethod
     def plan_for_job_task(
@@ -291,8 +304,10 @@ class HierarchicalPlanningService:
         args = args or {}
         if isinstance(intent, JobIntent):
             task = intent.task
+            search_args: dict[str, Any] = intent.search.model_dump(exclude_none=True)
         else:
             task = str(intent.get("task") or TASK_SEARCH)
+            search_args = dict(intent.get("search") or {})
         if task == TASK_EXTRACT:
             steps: list[JobPlanStep] = [
                 cls._job_step(
@@ -318,6 +333,7 @@ class HierarchicalPlanningService:
                         NODE_SCRAPE_JOBS,
                         "Jobs found.",
                         "Job matching needs current jobs.",
+                        {"search": search_args},
                     )
                 )
             steps.append(
@@ -333,6 +349,7 @@ class HierarchicalPlanningService:
                 NODE_SCRAPE_JOBS,
                 "Jobs found.",
                 "User asked to find jobs.",
+                {"search": search_args},
             )
         ]
 
@@ -413,7 +430,6 @@ class HierarchicalPlanningService:
                 for item in (args.get("cv") or [])
                 if isinstance(item, dict)
             ],
-            "need_to_extract": int(args.get("need_to_extract") or 0),
         }
         intent_schema: type[CvIntent] = (
             SingleCvIntent if len(args.get("cv") or []) < 2 else CvIntent
@@ -456,6 +472,7 @@ class HierarchicalPlanningService:
             "validation_status": item.get("validation_status"),
             "source": item.get("source"),
             "has_content": bool(str(item.get("content") or "").strip()),
+            "has_features": bool(item.get("features")),
         }
 
     def _job_planner_context(
@@ -481,8 +498,6 @@ class HierarchicalPlanningService:
             "job": [self._job_summary(item) for item in jobs],
             "pasted_job_available": pasted_job_available,
             "cv_available": has_cv,
-            "need_to_search": bool(args.get("need_to_search")),
-            "need_to_extract": int(args.get("need_to_extract") or 0),
         }
         return context
 
@@ -505,10 +520,11 @@ class HierarchicalPlanningService:
             ],
         )
         payload: dict[str, Any] = intent.model_dump()
-        search: dict[str, Any] = dict(payload.pop("search") or {})
+        payload.pop("search", None)
         return {
             "plan": [
-                step.model_dump() for step in self.plan_for_job_task(intent, args)
+                step.model_dump(exclude_none=True)
+                for step in self.plan_for_job_task(intent, args)
             ],
-            "args": {**args, **payload, "search": search},
+            "args": {**args, **payload},
         }

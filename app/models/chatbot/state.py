@@ -6,7 +6,7 @@ The three reducers stay module-level functions: they are referenced inside
 
 from __future__ import annotations
 
-from typing import Annotated, Any, Literal, TypedDict
+from typing import Annotated, Any, Literal, NotRequired, TypedDict
 
 from langchain_core.messages import AnyMessage
 from langgraph.graph.message import add_messages
@@ -70,6 +70,7 @@ class PlanStepState(TypedDict):
     node: str
     expected: str
     reason: str
+    args: NotRequired[dict[str, Any]]
 
 
 class ParentIntentState(TypedDict, total=False):
@@ -126,7 +127,6 @@ class ParentPlannerInputState(TypedDict, total=False):
 
 class CvSubagentArgsState(TypedDict, total=False):
     cv: list[dict[str, Any]]
-    need_to_extract: int
     action: str
     cv_ids: list[str]
     review_mode: str
@@ -151,8 +151,6 @@ class CvActionState(TypedDict, total=False):
 class JobSubagentArgsState(TypedDict, total=False):
     cv: list[dict[str, Any]]
     job: list[dict[str, Any]]
-    need_to_search: bool
-    need_to_extract: int
     cv_ids: list[str]
     job_ids: list[str]
     source: str
@@ -183,15 +181,17 @@ class JobActionState(TypedDict, total=False):
     validation: ValidationState
 
 
-class FinalResponseArgsState(TypedDict):
+class FinalResponseArgsState(TypedDict, total=False):
     cv: list[dict[str, Any]]
     job: list[dict[str, Any]]
+    order: int
+    match_result: list[dict[str, Any]]
 
 
 class FinalResponseState(TypedDict):
     timeline: list[TimelineEventState]
     args: FinalResponseArgsState
-    validation: ValidationState
+    error: Any
 
 
 class ConversationState(TypedDict, total=False):
